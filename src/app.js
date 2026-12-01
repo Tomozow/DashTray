@@ -141,7 +141,7 @@ function renderNav() {
     gr.oncontextmenu = (e) => navMenu(e, g.id, g.id, null);
     nav.append(gr);
     for (const c of shown) {
-      const r = row('ch', c.id, '# ' + c.name);
+      const r = row('ch', c.id, (c.type === 2 || c.type === 13 ? '🔊 ' : '# ') + c.name);
       r.oncontextmenu = (e) => navMenu(e, c.id, g.id, c.id);
       nav.append(r);
     }

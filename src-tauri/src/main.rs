@@ -18,6 +18,8 @@ use tokio::sync::oneshot;
 
 const SCOPES: [&str; 3] = ["rpc", "messages.read", "rpc.notifications.read"];
 const TEXT_TYPES: [i64; 2] = [0, 5]; // テキスト / アナウンス
+const VOICE_TYPES: [i64; 2] = [2, 13]; // ボイス / ステージ
+const VOICE_EVENTS: [&str; 2] = ["VOICE_STATE_CREATE", "VOICE_STATE_DELETE"];
 const THREAD_TYPES: [i64; 3] = [10, 11, 12]; // アナウンスのスレッド / 公開スレッド / プライベートスレッド
 const CATCH_UP_GAP_MS: u64 = 200; // 起動時の取り込みで GET_CHANNEL を送る間隔
 const MAX_FRAME: usize = 16 << 20; // RPC で受け取る 1 フレームの上限（壊れた長さで巨大なメモリを確保しない）
@@ -212,6 +214,8 @@ struct Data {
     channels: HashMap<String, Vec<Value>>, // guildId -> テキストチャンネル
     chan_info: HashMap<String, ChanInfo>,
     subs: HashSet<String>,
+    voice_subs: HashSet<String>,                          // 入退室を監視中のボイスチャンネル（VOICE_STATE_* を購読済み）
+    voice_members: HashMap<String, HashMap<String, String>>, // ボイスチャンネル id -> 今いるメンバー（ユーザー id -> 表示名）
     last_sound: HashMap<String, Instant>, // チャンネルごとに最後に通知音を鳴らした時刻
     autostart: bool,
 }
@@ -225,6 +229,7 @@ struct Core {
     writer: tokio::sync::Mutex<Option<WriteHalf<NamedPipeClient>>>,
     pending: Mutex<Pending>,
     reconnect: tokio::sync::Notify, // Client ID を変えたとき、今の接続を切ってやり直す
+    voice_lock: tokio::sync::Mutex<()>, // 入退室の差分取りを 1 つずつにする
 }
 
 fn s(v: &Value) -> String {
@@ -606,7 +611,12 @@ impl Core {
                 Err(e) => Some(e),
             };
             *self.writer.lock().await = None;
-            self.lock().subs.clear();
+            {
+                let mut d = self.lock();
+                d.subs.clear();
+                d.voice_subs.clear();
+                d.voice_members.clear();
+            }
             for (_, tx) in self.pending.lock().unwrap().drain() {
                 let _ = tx.send(Err("切断されました".into()));
             }
@@ -724,7 +734,7 @@ impl Core {
             .as_array()
             .into_iter()
             .flatten()
-            .filter(|c| c["type"].as_i64().is_some_and(|t| TEXT_TYPES.contains(&t)))
+            .filter(|c| c["type"].as_i64().is_some_and(|t| TEXT_TYPES.contains(&t) || VOICE_TYPES.contains(&t)))
             .cloned()
             .collect();
         let mut d = self.lock();
@@ -747,10 +757,16 @@ impl Core {
             let dms: HashSet<String> = d.saved.dms.keys().filter(|id| all_dm || favs.contains(*id)).cloned().collect();
             (all, favs, dms, d.guilds.iter().map(|g| s(&g["id"])).collect::<Vec<_>>(), d.saved.threads.clone())
         };
+        let mut voice_want: HashSet<String> = HashSet::new();
         for g in guild_ids {
             for c in self.load_channels(&g).await.unwrap_or_default() {
                 let id = s(&c["id"]);
-                if all || favs.contains(&g) || favs.contains(&id) {
+                // ボイスチャンネルは ★ したものだけ入退室を監視する（メッセージは購読しない）
+                if c["type"].as_i64().is_some_and(|t| VOICE_TYPES.contains(&t)) {
+                    if favs.contains(&id) {
+                        voice_want.insert(id);
+                    }
+                } else if all || favs.contains(&g) || favs.contains(&id) {
                     want.insert(id);
                 }
             }
@@ -777,12 +793,98 @@ impl Core {
             let _ = self.cmd("UNSUBSCRIBE", json!({ "channel_id": id }), Some("MESSAGE_CREATE")).await;
             self.lock().subs.remove(&id);
         }
+        self.sync_voice_subs(voice_want).await;
     }
 
+    // ボイスチャンネルの入退室（VOICE_STATE_CREATE / DELETE）の購読を want に合わせる
+    async fn sync_voice_subs(&self, want: HashSet<String>) {
+        let mut added = false;
+        for id in &want {
+            if self.lock().voice_subs.contains(id) {
+                continue;
+            }
+            let mut ok = true;
+            for evt in VOICE_EVENTS {
+                if let Err(e) = self.cmd("SUBSCRIBE", json!({ "channel_id": id }), Some(evt)).await {
+                    eprintln!("SUBSCRIBE {evt} {id} {e}");
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                self.lock().voice_subs.insert(id.clone());
+                added = true;
+            }
+        }
+        let extra: Vec<String> = self.lock().voice_subs.iter().filter(|x| !want.contains(*x)).cloned().collect();
+        for id in extra {
+            for evt in VOICE_EVENTS {
+                let _ = self.cmd("UNSUBSCRIBE", json!({ "channel_id": id }), Some(evt)).await;
+            }
+            let mut d = self.lock();
+            d.voice_subs.remove(&id);
+            d.voice_members.remove(&id);
+        }
+        if added {
+            self.voice_check().await; // 今いるメンバーを控える（最初は通知しない）
+        }
+    }
+
+    // GET_CHANNEL の voice_states から、そのボイスチャンネルにいるメンバー（ユーザー id -> 表示名）を得る
+    async fn voice_members(&self, cid: &str) -> Option<HashMap<String, String>> {
+        let ch = self.cmd("GET_CHANNEL", json!({ "channel_id": cid }), None).await.ok()?;
+        let list = ch["voice_states"].as_array()?;
+        Some(
+            list.iter()
+                .map(|v| {
+                    let u = &v["user"];
+                    let name = [&v["nick"], &u["global_name"], &u["username"]].into_iter().map(s).find(|x| !x.is_empty()).unwrap_or_default();
+                    (s(&u["id"]), name)
+                })
+                .collect(),
+        )
+    }
+
+    // VOICE_STATE_* のイベントにチャンネルは含まれないので、監視中の各チャンネルのメンバーを取り直して前回との差を入退室とする
+    async fn voice_check(&self) {
+        let _guard = self.voice_lock.lock().await;
+        let ids: Vec<String> = self.lock().voice_subs.iter().cloned().collect();
+        let me = self.me_id();
+        for cid in ids {
+            let Some(now) = self.voice_members(&cid).await else { continue };
+            let prev = self.lock().voice_members.insert(cid.clone(), now.clone());
+            let Some(prev) = prev else { continue }; // 初回は控えるだけ
+            let joined = now.iter().filter(|(u, _)| !prev.contains_key(*u));
+            let left = prev.iter().filter(|(u, _)| !now.contains_key(*u));
+            for (joined_flag, (uid, name)) in joined.map(|x| (true, x)).chain(left.map(|x| (false, x))) {
+                if me.as_deref() != Some(uid.as_str()) {
+                    self.voice_notify(&cid, uid, name, joined_flag);
+                }
+            }
+        }
+    }
+
+    // 入退室を、その場で届いたメッセージのように一覧・履歴・未読・通知に流す（★ したトレイに出る）
+    fn voice_notify(&self, cid: &str, uid: &str, name: &str, joined: bool) {
+        // Discord の snowflake 風 id（時刻順に並ぶ）。低い 22 ビットは同時刻の重なり避け
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        let id = (((now.as_millis() as u64).saturating_sub(1_420_070_400_000)) << 22) | (now.subsec_nanos() as u64 & 0x3F_FFFF);
+        let what = if joined { "入室" } else { "退室" };
+        let msg = json!({
+            "id": id.to_string(),
+            "author": { "id": uid, "username": name },
+            "content": format!("ボイスチャンネルに{what}しました"),
+            "timestamp": iso_now(),
+        });
+        self.log(&format!("ボイス {what} {cid} {name}"));
+        let (place, gid) = self.place(cid);
+        self.add_message(cid, place, gid, &msg, true);
+    }
     async fn on_event(self: Arc<Self>, evt: &str, data: Value) {
         let cid = s(&data["channel_id"]);
         match evt {
             "READY" => self.start().await,
+            "VOICE_STATE_CREATE" | "VOICE_STATE_DELETE" => self.voice_check().await,
             "MESSAGE_CREATE" => {
                 if let Some(tid) = thread_from(&data["message"]) {
                     self.find_thread(&tid, Some(cid.clone())).await;
@@ -1012,12 +1114,13 @@ impl Core {
         // ポータブル版はインストールで登録されるアプリ ID が無くトーストを出せないので音だけ
         if toast && !cfg!(feature = "portable") {
             let app = self.app.clone();
+            let dir = self.path.parent().unwrap().to_path_buf();
             let body: String = body.chars().take(200).collect();
             std::thread::spawn(move || {
                 // 開発中はインストールされていないので PowerShell の名前で出す
                 let aumid = if cfg!(debug_assertions) { Toast::POWERSHELL_APP_ID.to_string() } else { app.config().identifier.clone() };
                 let a = app.clone();
-                let _ = Toast::new(&aumid)
+                let r = Toast::new(&aumid)
                     .title(&title)
                     .text1(&body)
                     .sound(None) // 音はアプリ側で鳴らす
@@ -1026,6 +1129,9 @@ impl Core {
                         Ok(())
                     })
                     .show();
+                if let Err(e) = r {
+                    log_to(&dir, &format!("トースト失敗 ({aumid}): {e:?}"));
+                }
             });
         }
         if let Some(snd) = sound {
@@ -1583,6 +1689,7 @@ fn main() {
                 writer: Default::default(),
                 pending: Default::default(),
                 reconnect: Default::default(),
+                voice_lock: Default::default(),
             });
             app.manage(core.clone());
 
