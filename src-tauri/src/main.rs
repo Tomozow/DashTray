@@ -174,10 +174,30 @@ struct Settings {
     client_id: String, // 自分で作った Developer Portal アプリの ID。空なら共有の CLIENT_ID
     history: u64,      // プレビュー用にチャンネルごとに残す件数（0〜10、0 なら残さない）
     merge_threads: bool, // スレッドの発言を親チャンネルの行・履歴にまとめる
+    pin_unread: bool,    // ★ と DM の未読を一覧の先頭に固定する
+    fav_only_unread: bool, // ★ を付けていないチャンネルは未読ハイライトしない
+    unread_level: u8,    // 未読ハイライトの強調（1: 控えめ / 2: 標準 / 3: 強め）
 }
 impl Default for Settings {
     fn default() -> Self {
-        Settings { inbox_all: false, inbox_dm: false, inbox_mix: false, mix_dm_only: false, inbox_badge: true, group_by: "server".into(), start_minimized: true, sound_cooldown: 0, always_on_top: false, tray_badge: true, client_id: String::new(), history: 5, merge_threads: false }
+        Settings {
+            inbox_all: false,
+            inbox_dm: false,
+            inbox_mix: false,
+            mix_dm_only: false,
+            inbox_badge: true,
+            group_by: "server".into(),
+            start_minimized: true,
+            sound_cooldown: 0,
+            always_on_top: false,
+            tray_badge: true,
+            client_id: String::new(),
+            history: 5,
+            merge_threads: false,
+            pin_unread: false,
+            fav_only_unread: false,
+            unread_level: 2,
+        }
     }
 }
 
@@ -446,6 +466,15 @@ fn show(app: &AppHandle) {
         let _ = w.show();
         let _ = w.set_focus();
     }
+}
+
+// ボイスチャンネルの前回のメンバーと今のメンバーの差分から、(自分以外の入退室一覧, 自分が入室中か) を返す
+fn voice_changes(prev: &HashMap<String, String>, now: &HashMap<String, String>, me: Option<&str>) -> (Vec<(String, String, bool)>, bool) {
+    let in_room = me.is_some_and(|m| now.contains_key(m));
+    let joined = now.iter().filter(|(u, _)| !prev.contains_key(*u)).map(|(u, n)| (u.clone(), n.clone(), true));
+    let left = prev.iter().filter(|(u, _)| !now.contains_key(*u)).map(|(u, n)| (u.clone(), n.clone(), false));
+    let events = joined.chain(left).filter(|(u, _, _)| me != Some(u.as_str())).collect();
+    (events, in_room)
 }
 
 impl Core {
@@ -854,18 +883,16 @@ impl Core {
             let Some(now) = self.voice_members(&cid).await else { continue };
             let prev = self.lock().voice_members.insert(cid.clone(), now.clone());
             let Some(prev) = prev else { continue }; // 初回は控えるだけ
-            let joined = now.iter().filter(|(u, _)| !prev.contains_key(*u));
-            let left = prev.iter().filter(|(u, _)| !now.contains_key(*u));
-            for (joined_flag, (uid, name)) in joined.map(|x| (true, x)).chain(left.map(|x| (false, x))) {
-                if me.as_deref() != Some(uid.as_str()) {
-                    self.voice_notify(&cid, uid, name, joined_flag);
-                }
+            let (events, in_room) = voice_changes(&prev, &now, me.as_deref());
+            for (uid, name, joined) in events {
+                // 自分が入室中の部屋では Discord 側で入退室音が鳴るので DashTray の通知音は鳴らさない
+                self.voice_notify(&cid, &uid, &name, joined, in_room);
             }
         }
     }
 
     // 入退室を、その場で届いたメッセージのように一覧・履歴・未読・通知に流す（★ したトレイに出る）
-    fn voice_notify(&self, cid: &str, uid: &str, name: &str, joined: bool) {
+    fn voice_notify(&self, cid: &str, uid: &str, name: &str, joined: bool, mute_sound: bool) {
         // Discord の snowflake 風 id（時刻順に並ぶ）。低い 22 ビットは同時刻の重なり避け
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
         let id = (((now.as_millis() as u64).saturating_sub(1_420_070_400_000)) << 22) | (now.subsec_nanos() as u64 & 0x3F_FFFF);
@@ -878,7 +905,7 @@ impl Core {
         });
         self.log(&format!("ボイス {what} {cid} {name}"));
         let (place, gid) = self.place(cid);
-        self.add_message(cid, place, gid, &msg, true);
+        self.add_message(cid, place, gid, &msg, true, mute_sound);
     }
     async fn on_event(self: Arc<Self>, evt: &str, data: Value) {
         let cid = s(&data["channel_id"]);
@@ -890,7 +917,7 @@ impl Core {
                     self.find_thread(&tid, Some(cid.clone())).await;
                 }
                 let (place, gid) = self.place(&cid);
-                self.add_message(&cid, place, gid, &data["message"], true);
+                self.add_message(&cid, place, gid, &data["message"], true, false);
             }
             "NOTIFICATION_CREATE" => {
                 if self.lock().subs.contains(&cid) {
@@ -901,7 +928,7 @@ impl Core {
                 // 購読していないスレッドの発言は通知でだけ分かる。覚えて購読に加える
                 if known || ch.as_ref().is_some_and(|c| self.remember_thread(&cid, c, None)) {
                     let (place, gid) = self.place(&cid);
-                    self.add_message(&cid, place, gid, &data["message"], true);
+                    self.add_message(&cid, place, gid, &data["message"], true, false);
                     return;
                 }
                 // DM 一覧は RPC で取れないので、通知で届いた DM から一覧を作る
@@ -929,7 +956,7 @@ impl Core {
                     let me = self.clone();
                     tauri::async_runtime::spawn(async move { me.sync_subs().await });
                 }
-                self.add_message(&cid, format!("DM {name}"), None, &data["message"], true);
+                self.add_message(&cid, format!("DM {name}"), None, &data["message"], true, false);
             }
             _ => {}
         }
@@ -978,25 +1005,27 @@ impl Core {
     }
 
     // 起動していなかった間のメッセージを取り込む。保存済みで一番新しいメッセージより後のものだけ（ID は時刻順）。
-    // トーストは出さず、音はタブの並びで先にあるトレイのものを 1 回だけ鳴らす
+    // トーストは出さず、音は最初に通知対象の新着が見つかった時点で 1 回だけすぐ鳴らす（全サーバー巡回終わりまで待たない）
     async fn catch_up(self: &Arc<Self>) {
         let (since, ids) = {
             let d = self.lock();
             let since = d.saved.messages.iter().filter_map(|m| m.id.parse::<u64>().ok()).max();
-            // ★ した DM・チャンネル・サーバー → その他の DM → 受信したことのあるチャンネル → その他 の順
+            // ★ したチャンネル・DM → その他の DM → ★ したサーバーのチャンネル → 受信したことのあるチャンネル → その他 の順
             let favs: HashSet<&String> = d.saved.trays.iter().flat_map(|t| t.favorites.keys()).collect();
             let rank = |cid: &String| {
                 let gid = d.chan_info.get(cid).map(|c| &c.guild_id);
-                if favs.contains(cid) || gid.is_some_and(|g| favs.contains(g)) {
+                if favs.contains(cid) {
                     0
                 } else if d.saved.dms.contains_key(cid) {
                     1
-                } else if d.saved.messages.iter().any(|m| &m.channel_id == cid) {
+                } else if gid.is_some_and(|g| favs.contains(g)) {
                     2
+                } else if d.saved.messages.iter().any(|m| &m.channel_id == cid) {
+                    3
                 } else if gid.is_some_and(|g| d.saved.messages.iter().any(|m| m.guild_id.as_ref() == Some(g))) {
-                    3 // 受信したことのあるサーバーの他のチャンネル
+                    4 // 受信したことのあるサーバーの他のチャンネル
                 } else {
-                    4
+                    5
                 }
             };
             let mut ids: Vec<String> = d.subs.iter().cloned().collect();
@@ -1004,7 +1033,7 @@ impl Core {
             (since, ids)
         };
         let Some(since) = since else { return }; // 初回は過去の発言を拾わない
-        let mut best: Option<(usize, String)> = None;
+        let mut played = false;
         let (mut ids, mut added, mut skipped, mut i) = (ids, 0, 0, 0);
         while i < ids.len() {
             let cid = ids[i].clone();
@@ -1051,18 +1080,18 @@ impl Core {
                 }
             }
             added += 1;
-            if let Some(hit) = self.add_message(&cid, place, gid, m, false) {
-                if best.as_ref().is_none_or(|b| hit.0 < b.0) {
-                    best = Some(hit);
+            if let Some((_, snd)) = self.add_message(&cid, place, gid, m, false, false) {
+                if !played {
+                    played = true;
+                    self.notify(String::new(), String::new(), false, Some(snd));
                 }
             }
         }
         self.log(&format!("取り込み: {} チャンネル中 新着 {added} 件、受信済みで省略 {skipped} 件", ids.len()));
-        self.notify(String::new(), String::new(), false, best.map(|b| b.1));
     }
 
     // live = false（取り込み）なら通知せず、鳴らすはずだった音を（トレイの位置, 音）で返す
-    fn add_message(&self, cid: &str, place: String, guild_id: Option<String>, m: &Value, live: bool) -> Option<(usize, String)> {
+    fn add_message(&self, cid: &str, place: String, guild_id: Option<String>, m: &Value, live: bool, mute_sound: bool) -> Option<(usize, String)> {
         let (title, body, toast, sound) = {
             let mut d = self.lock();
             let me_id = d.me.as_ref().map(|x| s(&x["id"]));
@@ -1099,10 +1128,10 @@ impl Core {
             if !live {
                 drop(d);
                 self.update();
-                return sound;
+                return if mute_sound { None } else { sound };
             }
             let cd = d.saved.settings.sound_cooldown;
-            let sound = sound.map(|x| x.1).filter(|_| sound_ok(&mut d.last_sound, cid, cd, Instant::now()));
+            let sound = if mute_sound { None } else { sound.map(|x| x.1).filter(|_| sound_ok(&mut d.last_sound, cid, cd, Instant::now())) };
             (format!("{author} — {place}"), item.content, toast, sound)
         };
         self.update();
@@ -1393,6 +1422,15 @@ fn set_settings(c: S, patch: Value) {
         if let Some(b) = patch["mergeThreads"].as_bool() {
             d.saved.settings.merge_threads = b;
         }
+        if let Some(b) = patch["pinUnread"].as_bool() {
+            d.saved.settings.pin_unread = b;
+        }
+        if let Some(b) = patch["favOnlyUnread"].as_bool() {
+            d.saved.settings.fav_only_unread = b;
+        }
+        if let Some(n) = patch["unreadLevel"].as_u64().filter(|n| (1..=3).contains(n)) {
+            d.saved.settings.unread_level = n as u8;
+        }
         if let Some(b) = patch["trayBadge"].as_bool() {
             d.saved.settings.tray_badge = b;
         }
@@ -1405,7 +1443,9 @@ fn set_settings(c: S, patch: Value) {
         c.save(&d);
     }
     c.update();
-    resync(&c);
+    if ["inboxAll", "inboxDm", "inboxMix"].iter().any(|k| !patch[k].is_null()) {
+        resync(&c);
+    }
 }
 
 // 空なら共有の ID に戻す。トークンは元の ID のアプリのものなので捨て、Discord で許可し直す
@@ -1860,5 +1900,30 @@ mod tests {
         assert!(sound_ok(&mut last, "b", 10, t + Duration::from_secs(9)));
         assert!(sound_ok(&mut last, "a", 10, t + Duration::from_secs(10)));
         assert!(sound_ok(&mut last, "a", 0, t + Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn voice_changes_mutes_when_in_room() {
+        let m = |pairs: &[(&str, &str)]| -> HashMap<String, String> { pairs.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect() };
+        // 自分が入室中の部屋に別のユーザーが入ってきた -> イベントあり、in_room = true（音は鳴らさない）
+        let (ev, in_room) = voice_changes(&m(&[("me", "自分")]), &m(&[("me", "自分"), ("u2", "相手")]), Some("me"));
+        assert!(in_room);
+        assert_eq!(ev, vec![("u2".into(), "相手".into(), true)]);
+        // 自分が入室していない部屋に別のユーザーが入ってきた -> in_room = false（音を鳴らす）
+        let (ev, in_room) = voice_changes(&m(&[]), &m(&[("u2", "相手")]), Some("me"));
+        assert!(!in_room);
+        assert_eq!(ev, vec![("u2".into(), "相手".into(), true)]);
+        // 自分自身の入室はイベントに含めない
+        let (ev, in_room) = voice_changes(&m(&[]), &m(&[("me", "自分")]), Some("me"));
+        assert!(in_room);
+        assert!(ev.is_empty());
+    }
+
+    #[test]
+    fn settings_defaults_for_unread_options() {
+        let s: Settings = serde_json::from_str("{}").unwrap();
+        assert!(!s.pin_unread);
+        assert!(!s.fav_only_unread);
+        assert_eq!(s.unread_level, 2);
     }
 }

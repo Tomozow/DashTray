@@ -13,7 +13,11 @@ const usable = () => v.trays.filter((t) => t.id === 'inbox' ? v.settings.inboxAl
 const byServer = () => v.settings.groupBy !== 'channel';
 const merged = () => v.settings.mergeThreads; // スレッドの発言を親チャンネルにまとめる
 const inFav = (f, m) => !!(f[m.channelId] || (m.parentId && f[m.parentId]) || (m.guildId && f[m.guildId]));
+const favTrays = () => v.trays.filter((t) => !inboxId(t.id));
+const anyFavId = (id) => favTrays().some((t) => t.favorites[id]);
+const anyFavMsg = (m) => favTrays().some((t) => inFav(t.favorites, m));
 const chKey = (m) => (merged() && m.parentId) || m.channelId; // 一覧でまとめる単位のチャンネル
+let holdPin = null, holdTimer; // ピン留めされた未読のダブルクリック中に位置が飛ばないよう一瞬だけ保持する
 function trayMessages(t) {
   const groups = new Map();
   for (const m of v.messages) { // 新しい順
@@ -21,7 +25,15 @@ function trayMessages(t) {
     const k = byServer() ? m.guildId || m.channelId : chKey(m);
     groups.has(k) ? groups.get(k).push(m) : groups.set(k, [m]);
   }
-  return [...groups.values()].map((g) => ({ ...g[0], read: g.every((x) => x.read) }));
+  const rows = [...groups.values()].map((g) => ({
+    ...g[0],
+    read: g.every((x) => x.read),
+    fav: anyFavMsg(g[0]) || g.some((x) => !x.read && anyFavMsg(x)),
+    impUnread: g.some((x) => !x.read && (!x.guildId || anyFavMsg(x))),
+  }));
+  if (!v.settings.pinUnread) return rows;
+  const pinned = (r) => r.impUnread || r.id === holdPin;
+  return [...rows.filter(pinned), ...rows.filter((r) => !pinned(r))];
 }
 const open = new Set();
 try { cur = localStorage.tray || null; } catch {}
@@ -41,15 +53,18 @@ function avatar(url, name) {
 }
 
 // icon: undefined ならアイコンなし、null なら頭文字
-// onClick を省くと行のクリックで ☆ を切り替える（受信トレイでは何もしない）
+// onClick を省くと行のクリックで ☆ を切り替える（受信トレイでは他のトレイで ★ した項目に ★ を表示する）
+const sideFav = (id) => (isInbox() ? anyFavId(id) : !!favs[id]);
 function row(cls, id, name, onClick, icon) {
   const r = el('div', 'row ' + cls);
-  const fav = !!favs[id];
+  const fav = sideFav(id);
   const toggle = () => { if (!isInbox()) api.setFav(cur, id, !fav); };
-  const s = el('span', 'star' + (fav ? ' on' : ''), fav ? '★' : '☆');
-  s.title = 'お気に入り';
-  s.onclick = (e) => { e.stopPropagation(); toggle(); };
-  if (!isInbox()) r.append(s);
+  if (!isInbox() || fav) {
+    const s = el('span', 'star' + (fav ? ' on' : ''), fav ? '★' : '☆');
+    s.title = isInbox() ? favTrays().filter((t) => t.favorites[id]).map((t) => t.name).join(' / ') : 'お気に入り';
+    if (!isInbox()) s.onclick = (e) => { e.stopPropagation(); toggle(); };
+    r.append(s);
+  }
   if (icon !== undefined) r.append(avatar(icon, name));
   r.append(el('span', 'name', name));
   const unread = msgs.filter((m) => !m.read && (m.channelId === id || m.parentId === id || m.guildId === id)).length;
@@ -103,9 +118,9 @@ function renderNav() {
   dmSec.append(ab);
   nav.append(dmSec);
   if (!dmBox.hidden) { nav.append(dmBox); dmInput.focus(); }
-  // お気に入りのみ: このトレイで ★ したものだけ（受信トレイには ★ が無いので効かない）
-  const fo = favOnly && !isInbox();
-  const dms = sorted(Object.entries(v.dms).filter(([id, d]) => hit(d.name) && (!fo || favs[id])), ([id]) => id, ([, d]) => d.name);
+  // お気に入りのみ: このトレイ（受信トレイならいずれかのトレイ）で ★ したものだけ
+  const fo = favOnly;
+  const dms = sorted(Object.entries(v.dms).filter(([id, d]) => hit(d.name) && (!fo || sideFav(id))), ([id]) => id, ([, d]) => d.name);
   if (!dms.length && !q && !fo) nav.append(el('div', 'sec', '（DM を受信すると表示されます）'));
   for (const [id, d] of dms) {
     const r = row('', id, d.name, null, d.icon ?? null);
@@ -121,8 +136,8 @@ function renderNav() {
   for (const g of sorted(v.guilds, (g) => g.id, (g) => g.name)) {
     const chs = v.channels[g.id] || [];
     const gHit = hit(g.name);
-    const favChs = fo ? chs.filter((c) => favs[c.id]) : [];
-    if (fo && !favs[g.id] && !favChs.length) continue;
+    const favChs = fo ? chs.filter((c) => sideFav(c.id)) : [];
+    if (fo && !sideFav(g.id) && !favChs.length) continue;
     // 閉じていても、検索に一致したチャンネルとお気に入りのみ表示時の ★ チャンネルは出す
     const chHits = q ? (fo ? favChs : chs).filter((c) => hit(c.name)) : favChs;
     if (!gHit && !chHits.length) continue;
@@ -168,7 +183,7 @@ function place(m) {
 // w: 既定の幅(px)。本文は残りの幅を使う
 const COLS = [
   // 受信トレイだけ: 他のトレイで ★ しているチャンネル / サーバー / DM に ★ を出す。行ごとに別の grid なので、無い行も透明な ★ で幅をそろえる
-  { key: 'star', label: '★', fit: true, cell: (m) => el('span', v.trays.some((t) => inFav(t.favorites, m)) ? 'fav' : 'fav off', '★') },
+  { key: 'star', label: '★', fit: true, cell: (m) => el('span', m.fav ? 'fav' : 'fav off', '★') },
   { key: 'time', label: '時間', w: 140, cell: (m) => el('span', 't', new Date(m.time).toLocaleString()) },
   { key: 'author', label: '投稿者', w: 160, cell: (m) => who(m, 'span', 'w', m.author) },
   { key: 'where', label: 'サーバー', w: 160, cell: (m) => el('span', 't', place(m)[0]) },
@@ -213,10 +228,29 @@ function renderList() {
   const shown = msgs;
   if (!shown.length) list.append(el('div', 'empty', isInbox() ? 'まだ新着はありません。' : 'サイドバーで ☆ を付けると、このトレイに新着が表示されます。'));
   for (const m of shown) {
-    const r = el('div', 'msg' + (m.read ? '' : ' unread') + (selected === m.id ? ' sel' : ''));
+    const unread = v.settings.favOnlyUnread ? m.impUnread : !m.read;
+    const r = el('div', 'msg' + (unread ? ' unread' : '') + (selected === m.id ? ' sel' : ''));
     r.append(...cols.map((c) => c.cell(m)));
     // サーバーごとのときはまとめた分を全部既読にする
-    r.onclick = () => { selected = m.id; selCh = m.channelId; if (!m.read) byServer() && m.guildId ? api.markReadIn(m.guildId) : merged() ? api.markReadIn(chKey(m)) : api.markRead(m.id); render(); };
+    r.onclick = () => {
+      selected = m.id;
+      selCh = m.channelId;
+      if (!m.read) {
+        if (v.settings.pinUnread && m.impUnread) {
+          holdPin = m.id;
+          clearTimeout(holdTimer);
+          holdTimer = setTimeout(() => {
+            holdPin = null;
+            if (v) {
+              msgs = trayMessages(v.trays.find((t) => t.id === cur));
+              renderList();
+            }
+          }, 350);
+        }
+        byServer() && m.guildId ? api.markReadIn(m.guildId) : merged() ? api.markReadIn(chKey(m)) : api.markRead(m.id);
+      }
+      render();
+    };
     r.ondblclick = () => api.open(m.id);
     r.oncontextmenu = (e) => { e.preventDefault(); e.stopPropagation(); showMenu(e, msgMenu(m)); };
     list.append(r);
@@ -305,6 +339,8 @@ function selectTray(id) {
   if (id === cur) return; // 描き直すとダブルクリックが効かなくなるので同じタブなら何もしない
   cur = id;
   selected = null;
+  holdPin = null;
+  clearTimeout(holdTimer);
   try { localStorage.tray = id; } catch {}
   render();
 }
@@ -435,6 +471,7 @@ function render() {
   // 見ているチャンネルに新着が来ると前のメッセージは一覧から消えるので、同じチャンネルの最新を選び直す
   if (selected && !v.messages.some((x) => x.id === selected)) selected = v.messages.find((x) => x.channelId === selCh)?.id ?? null;
   msgs = trayMessages(tray);
+  document.body.dataset.unread = v.settings.unreadLevel || 2;
   showStatus(v.status);
   syncSort(); renderTabs(); renderNav(); renderList(); renderPreview();
   if (dlg.open) renderSettings();
@@ -464,6 +501,9 @@ function renderSettings() {
   document.getElementById('mergeThreads').checked = byServer() || v.settings.mergeThreads;
   document.getElementById('mergeThreads').disabled = byServer();
   document.getElementById('mergeThreadsNote').hidden = !byServer();
+  document.getElementById('pinUnread').checked = v.settings.pinUnread;
+  document.getElementById('unreadLevel').value = String(v.settings.unreadLevel || 2);
+  document.getElementById('favOnlyUnread').checked = v.settings.favOnlyUnread;
   document.getElementById('mixDmOnly').checked = v.settings.mixDmOnly;
   document.getElementById('mixDmOnlyRow').hidden = !x;
   document.getElementById('clientId').value = v.settings.clientId;
@@ -502,6 +542,9 @@ document.getElementById('autostart').onchange = (e) => api.setAutostart(e.target
 document.getElementById('startMinimized').onchange = (e) => api.setSettings({ startMinimized: e.target.checked });
 document.getElementById('trayBadge').onchange = (e) => api.setSettings({ trayBadge: e.target.checked });
 document.getElementById('mergeThreads').onchange = (e) => api.setSettings({ mergeThreads: e.target.checked });
+document.getElementById('pinUnread').onchange = (e) => api.setSettings({ pinUnread: e.target.checked });
+document.getElementById('unreadLevel').onchange = (e) => api.setSettings({ unreadLevel: +e.target.value });
+document.getElementById('favOnlyUnread').onchange = (e) => api.setSettings({ favOnlyUnread: e.target.checked });
 document.getElementById('mixDmOnly').onchange = (e) => api.setSettings({ mixDmOnly: e.target.checked });
 document.getElementById('alwaysOnTop').onchange = (e) => api.setSettings({ alwaysOnTop: e.target.checked });
 document.getElementById('history').onchange = (e) => api.setSettings({ history: Math.min(10, Math.max(0, Math.floor(+e.target.value) || 0)) });
@@ -681,14 +724,11 @@ document.getElementById('split').onmousedown = (e) => {
 // 並べ替えのプルダウン。「お気に入りのみ表示」は選ぶたびにオン/オフし、並べ替えの選択は戻す
 let sortMode = 'recent';
 try { sortMode = localStorage.sort === 'name' ? 'name' : 'recent'; favOnly = localStorage.favOnly === '1'; } catch {}
-// 受信トレイには ★ が無いので「お気に入りのみ表示」と仕切りは出さない
 function syncSort() {
-  const fo = favOnly && !isInbox();
   for (const o of sortSel.options) {
-    if (o.disabled || o.value === 'fav') o.hidden = isInbox();
     if (o.disabled) continue; // 仕切り
-    if (o.value === 'fav') o.text = (fo ? '✓ ' : '') + '★のみ表示';
-    else o.text = (o.value === 'name' ? '名前順' : '更新順') + (fo ? '（★のみ）' : '');
+    if (o.value === 'fav') o.text = (favOnly ? '✓ ' : '') + '★のみ表示';
+    else o.text = (o.value === 'name' ? '名前順' : '更新順') + (favOnly ? '（★のみ）' : '');
   }
   sortSel.value = sortMode;
 }
