@@ -4,10 +4,18 @@ let favs = {}, msgs = []; // 表示中トレイのお気に入り / 新着
 let editing = false; // タブ名を編集中は再描画しない
 let hiddenTabs = new Set();
 try { hiddenTabs = new Set(JSON.parse(localStorage.hiddenTabs || '[]')); } catch {}
-const inboxId = (id) => id === 'inbox' || id === 'inbox-dm' || id === 'inbox-mix';
-const isInbox = () => inboxId(cur); // 受信トレイ（サーバー用 / DM 用 / まとめ）は ★ なしで全件表示
-// 受信トレイは設定でオンのときだけ
-const usable = () => v.trays.filter((t) => t.id === 'inbox' ? v.settings.inboxAll : t.id === 'inbox-dm' ? v.settings.inboxDm : t.id === 'inbox-mix' ? v.settings.inboxMix : true);
+const inboxId = (id) => id === 'inbox' || id === 'inbox-dm' || id === 'inbox-mix' || id === 'inbox-mentions';
+const isInbox = () => inboxId(cur); // システムトレイ（受信トレイ・メンション）は ★ を持たない
+const mentionActive = () => v.settings.mentionImportant || v.settings.everyoneImportant;
+const isTargetMention = (m) => (v.settings.mentionImportant && !!m.mention) || (v.settings.everyoneImportant && !!m.mentionEveryone);
+// 受信トレイ・メンションタブは設定でオンのときだけ
+const usable = () => v.trays.filter((t) =>
+  t.id === 'inbox' ? v.settings.inboxAll
+  : t.id === 'inbox-dm' ? v.settings.inboxDm
+  : t.id === 'inbox-mix' ? v.settings.inboxMix
+  : t.id === 'inbox-mentions' ? v.settings.inboxMentions && mentionActive()
+  : true
+);
 // トレイの新着: 受信トレイはサーバー / DM の全件、それ以外は ★ したサーバー / チャンネル / DM のもの。
 // 設定に従いサーバーごと（DM は DM ごと）かチャンネルごとに最新 1 件へまとめ、まとめた中に未読があれば未読にする
 const byServer = () => v.settings.groupBy !== 'channel';
@@ -21,15 +29,24 @@ let holdPin = null, holdTimer; // ピン留めされた未読のダブルクリ�
 function trayMessages(t) {
   const groups = new Map();
   for (const m of v.messages) { // 新しい順
-    if (t.id === 'inbox-mix' ? false : t.id === 'inbox' ? !m.guildId : t.id === 'inbox-dm' ? !!m.guildId : !inFav(t.favorites, m)) continue;
-    const k = byServer() ? m.guildId || m.channelId : chKey(m);
+    if (
+      t.id === 'inbox-mix' ? false
+      : t.id === 'inbox' ? !m.guildId
+      : t.id === 'inbox-dm' ? !!m.guildId
+      : t.id === 'inbox-mentions' ? (!m.guildId || anyFavMsg(m) || !isTargetMention(m))
+      : !inFav(t.favorites, m)
+    ) continue;
+    const k = byServer() && t.id !== 'inbox-mentions' ? m.guildId || m.channelId : chKey(m);
     groups.has(k) ? groups.get(k).push(m) : groups.set(k, [m]);
   }
   const rows = [...groups.values()].map((g) => ({
     ...g[0],
+    ids: g.map((x) => x.id),
     read: g.every((x) => x.read),
     fav: anyFavMsg(g[0]) || g.some((x) => !x.read && anyFavMsg(x)),
-    impUnread: g.some((x) => !x.read && (!x.guildId || anyFavMsg(x))),
+    mention: !!g[0].mention || g.some((x) => !x.read && x.mention),
+    mentionEveryone: !!g[0].mentionEveryone || g.some((x) => !x.read && x.mentionEveryone),
+    impUnread: g.some((x) => !x.read && (!x.guildId || anyFavMsg(x) || isTargetMention(x))),
   }));
   if (!v.settings.pinUnread) return rows;
   const pinned = (r) => r.impUnread || r.id === holdPin;
@@ -49,6 +66,7 @@ function avatar(url, name) {
   if (!url) return el('span', 'av', [...name][0] ?? '?');
   const i = el('img', 'av');
   i.src = url;
+  i.onerror = () => i.replaceWith(el('span', 'av', [...name][0] ?? '?'));
   return i;
 }
 
@@ -59,12 +77,10 @@ function row(cls, id, name, onClick, icon) {
   const r = el('div', 'row ' + cls);
   const fav = sideFav(id);
   const toggle = () => { if (!isInbox()) api.setFav(cur, id, !fav); };
-  if (!isInbox() || fav) {
-    const s = el('span', 'star' + (fav ? ' on' : ''), fav ? '★' : '☆');
-    s.title = isInbox() ? favTrays().filter((t) => t.favorites[id]).map((t) => t.name).join(' / ') : 'お気に入り';
-    if (!isInbox()) s.onclick = (e) => { e.stopPropagation(); toggle(); };
-    r.append(s);
-  }
+  const s = el('span', 'star' + (fav ? ' on' : isInbox() ? ' off' : ''), fav ? '★' : '☆');
+  if (!isInbox() || fav) s.title = isInbox() ? favTrays().filter((t) => t.favorites[id]).map((t) => t.name).join(' / ') : 'お気に入り';
+  if (!isInbox()) s.onclick = (e) => { e.stopPropagation(); toggle(); };
+  r.append(s);
   if (icon !== undefined) r.append(avatar(icon, name));
   r.append(el('span', 'name', name));
   const unread = msgs.filter((m) => !m.read && (m.channelId === id || m.parentId === id || m.guildId === id)).length;
@@ -189,10 +205,21 @@ const COLS = [
   { key: 'where', label: 'サーバー', w: 160, cell: (m) => el('span', 't', place(m)[0]) },
   { key: 'channel', label: 'チャンネル', w: 140, cell: (m) => el('span', 't', place(m)[1]) },
   { key: 'group', label: 'グループ名', w: 160, cell: (m) => el('span', 't', v.dms[m.channelId]?.group ? v.dms[m.channelId].name : '') },
-  { key: 'content', label: '本文', cell: (m) => el('span', null, m.content) },
+  { key: 'content', label: '本文', cell: (m) => {
+    const s = el('span');
+    if (m.deleted) {
+      s.append(el('span', 'mtag del', '削除済み'), el('span', 'del-text', '投稿者により削除されました'));
+      return s;
+    }
+    if (v.settings.mentionImportant && m.mention) s.append(el('span', 'mtag', '@'));
+    if (v.settings.everyoneImportant && m.mentionEveryone) s.append(el('span', 'mtag ev', '@everyone'));
+    if (m.edited) s.append(el('span', 'mtag ed', '編集済み'));
+    s.append(m.content);
+    return s;
+  } },
 ];
 // DM トレイではサーバー / チャンネルの代わりにグループ名を出す
-const trayCols = () => COLS.filter((c) => (isInbox() || c.key !== 'star') && (cur === 'inbox-dm' ? c.key !== 'where' && c.key !== 'channel' : c.key !== 'group'));
+const trayCols = () => COLS.filter((c) => ((isInbox() && cur !== 'inbox-mentions') || c.key !== 'star') && (cur === 'inbox-dm' ? c.key !== 'where' && c.key !== 'channel' : c.key !== 'group'));
 let hidden = new Set(), colW = {};
 try { hidden = new Set(JSON.parse(localStorage.hiddenCols || '[]')); } catch {}
 try { colW = JSON.parse(localStorage.colW || '{}'); } catch {}
@@ -226,7 +253,7 @@ function renderList() {
   }));
   list.append(head);
   const shown = msgs;
-  if (!shown.length) list.append(el('div', 'empty', isInbox() ? 'まだ新着はありません。' : 'サイドバーで ☆ を付けると、このトレイに新着が表示されます。'));
+  if (!shown.length) list.append(el('div', 'empty', cur === 'inbox-mentions' ? '★ のないチャンネルの対象メンションはまだありません。（★ を付けたチャンネルのメンションは各トレイに表示されます）' : isInbox() ? 'まだ新着はありません。' : 'サイドバーで ☆ を付けると、このトレイに新着が表示されます。'));
   for (const m of shown) {
     const unread = v.settings.favOnlyUnread ? m.impUnread : !m.read;
     const r = el('div', 'msg' + (unread ? ' unread' : '') + (selected === m.id ? ' sel' : ''));
@@ -247,7 +274,11 @@ function renderList() {
             }
           }, 350);
         }
-        byServer() && m.guildId ? api.markReadIn(m.guildId) : merged() ? api.markReadIn(chKey(m)) : api.markRead(m.id);
+        if (cur === 'inbox-mentions') {
+          for (const id of m.ids) api.markRead(id);
+        } else {
+          byServer() && m.guildId ? api.markReadIn(m.guildId) : merged() ? api.markReadIn(chKey(m)) : api.markRead(m.id);
+        }
       }
       render();
     };
@@ -286,7 +317,7 @@ function linkify(text) {
 async function renderPreview() {
   const seq = ++previewSeq;
   const m = v.messages.find((x) => x.id === selected);
-  let list = m && v.settings.history ? await api.history(m.channelId).catch(() => []) : [];
+  let list = m && v.settings.history ? await api.history(m.channelId, cur === 'inbox-mentions').catch(() => []) : [];
   if (seq !== previewSeq) return; // 待っている間に描き直された
   const p = document.getElementById('preview');
   // 別のチャンネルか新しい発言が増えたら最新までスクロールし、それ以外の描き直しでは読んでいる位置を保つ
@@ -300,16 +331,20 @@ async function renderPreview() {
   b.onclick = () => api.open(m.id);
   const meta = el('div', 'meta');
   // 上部は一覧でまとめた単位: サーバーごとならサーバー名、スレッドをまとめるなら親チャンネル
-  const head = byServer() && m.guildId ? place(m)[0] : merged() && m.thread ? m.where.slice(0, -(' › ' + m.thread).length) : m.where;
+  const head = byServer() && cur !== 'inbox-mentions' && m.guildId ? place(m)[0] : merged() && m.thread ? m.where.slice(0, -(' › ' + m.thread).length) : m.where;
   meta.append(el('span', 'txt', head), b);
   p.append(meta);
   // 書き込み先が 2 か所以上なら、発言ごとに時刻の横へチャンネル・スレッドの札を付ける
   const mixed = new Set(list.map((x) => x.channelId)).size > 1;
   for (const x of list) {
-    const d = el('div', 'pm' + (x.mine ? ' mine' : '') + (x.id === m.id ? ' cur' : ''));
+    const d = el('div', 'pm' + (x.mine ? ' mine' : '') + (x.id === m.id ? ' cur' : '') + (x.deleted ? ' del' : ''));
     const w = who(x, 'div', 'who', `${x.author}  ${new Date(x.time).toLocaleString()}`);
     if (mixed) w.append(...tags(x));
-    d.append(w, linkify(x.content));
+    if (!x.deleted && x.mention) w.append(el('span', 'tag mn', '@メンション'));
+    if (!x.deleted && x.mentionEveryone) w.append(el('span', 'tag ev', '@everyone'));
+    if (x.deleted) w.append(el('span', 'tag del', '削除済み'));
+    else if (x.edited) w.append(el('span', 'tag ed', '編集済み'));
+    d.append(w, x.deleted ? el('div', 'body del-text', 'このメッセージは投稿者により削除されました') : linkify(x.content));
     p.append(d);
   }
   p.scrollTop = p.dataset.last !== prev ? p.scrollHeight : top;
@@ -444,7 +479,7 @@ function renderTabs() {
         ...(t.id === 'inbox-mix' ? [menuCheck('DM だけ通知する', v.settings.mixDmOnly, (on) => api.setSettings({ mixDmOnly: on }))] : []),
         el('hr'),
         menuItem('名前を変更', () => renameTab(t.id)),
-        menuItem('複製', async () => { const id = await api.duplicateTray(t.id); v = await api.get(); selectTray(id); }),
+        menuItem('複製', async () => { const id = await api.duplicateTray(t.id); v = await api.get(); if (id) selectTray(id); }, inboxId(t.id)),
         menuItem('削除', () => deleteTab(t), inboxId(t.id) || usable().length === 1),
         el('hr'),
         ...tabToggles(),
@@ -501,9 +536,17 @@ function renderSettings() {
   document.getElementById('mergeThreads').checked = byServer() || v.settings.mergeThreads;
   document.getElementById('mergeThreads').disabled = byServer();
   document.getElementById('mergeThreadsNote').hidden = !byServer();
+  const serverInbox = a || x;
   document.getElementById('pinUnread').checked = v.settings.pinUnread;
   document.getElementById('unreadLevel').value = String(v.settings.unreadLevel || 2);
-  document.getElementById('favOnlyUnread').checked = v.settings.favOnlyUnread;
+  document.getElementById('favOnlyUnread').checked = serverInbox && v.settings.favOnlyUnread;
+  document.getElementById('favOnlyUnread').disabled = !serverInbox;
+  document.getElementById('favOnlyUnreadNote').hidden = serverInbox;
+  document.getElementById('mentionImportant').checked = v.settings.mentionImportant;
+  document.getElementById('everyoneImportant').checked = v.settings.everyoneImportant;
+  document.getElementById('inboxMentions').checked = mentionActive() && v.settings.inboxMentions;
+  document.getElementById('inboxMentions').disabled = !mentionActive();
+  document.getElementById('inboxMentionsNote').hidden = mentionActive();
   document.getElementById('mixDmOnly').checked = v.settings.mixDmOnly;
   document.getElementById('mixDmOnlyRow').hidden = !x;
   document.getElementById('clientId').value = v.settings.clientId;
@@ -545,6 +588,9 @@ document.getElementById('mergeThreads').onchange = (e) => api.setSettings({ merg
 document.getElementById('pinUnread').onchange = (e) => api.setSettings({ pinUnread: e.target.checked });
 document.getElementById('unreadLevel').onchange = (e) => api.setSettings({ unreadLevel: +e.target.value });
 document.getElementById('favOnlyUnread').onchange = (e) => api.setSettings({ favOnlyUnread: e.target.checked });
+document.getElementById('mentionImportant').onchange = (e) => api.setSettings({ mentionImportant: e.target.checked });
+document.getElementById('everyoneImportant').onchange = (e) => api.setSettings({ everyoneImportant: e.target.checked });
+document.getElementById('inboxMentions').onchange = (e) => api.setSettings({ inboxMentions: e.target.checked });
 document.getElementById('mixDmOnly').onchange = (e) => api.setSettings({ mixDmOnly: e.target.checked });
 document.getElementById('alwaysOnTop').onchange = (e) => api.setSettings({ alwaysOnTop: e.target.checked });
 document.getElementById('history').onchange = (e) => api.setSettings({ history: Math.min(10, Math.max(0, Math.floor(+e.target.value) || 0)) });
@@ -694,7 +740,7 @@ function msgMenu(m) {
     el('hr'),
     menuItem('メッセージのリンクをコピー', () => copy(webUrl(p), 'リンク')),
     menuItem('メッセージのリンクをコピー（アプリ用 discord://）', () => copy(appUrl(p), 'リンク')),
-    menuItem('本文をコピー', () => copy(m.content, '本文')),
+    menuItem('本文をコピー', () => copy(m.content, '本文'), m.deleted),
     el('hr'),
     el('div', 'mh', m.guildId ? 'チャンネルをトレイに追加' : 'DM をトレイに追加'),
     ...trayChecks(m.channelId),

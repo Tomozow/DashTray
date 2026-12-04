@@ -15,26 +15,30 @@
 <dialog id="settings">
   <h2>設定</h2>
   <!-- 各行は「左に項目名と説明、右に操作部品」 -->
-  <h3>起動</h3>
+  <h3>起動とウィンドウ</h3>
   <label class="opt"><span>Windows 起動時に起動</span><input type="checkbox" id="autostart"></label>
   <label class="opt sub"><span>最小化して起動<small>タスクトレイに常駐します</small></span><input type="checkbox" id="startMinimized"></label>
   <label class="opt"><span>常に前面に表示</span><input type="checkbox" id="alwaysOnTop"></label>
-  <h3>一覧とプレビュー</h3>
-  <label class="opt"><span>新着のまとめ方</span><select id="groupBy"><option value="server">サーバーごと</option><option value="channel">チャンネルごと</option></select></label>
-  <label class="opt"><span>スレッドの発言を親チャンネルにまとめる<small id="mergeThreadsNote">サーバーごとにまとめているときは、スレッドもサーバーにまとまります</small></span><input type="checkbox" id="mergeThreads"></label>
-  <label class="opt"><span>★ と DM の未読を上に固定<small>未読のうち、★ を付けたものと DM を一覧の先頭に並べます</small></span><input type="checkbox" id="pinUnread"></label>
-  <label class="opt"><span>未読ハイライトの強調</span><select id="unreadLevel"><option value="1">控えめ</option><option value="2">標準</option><option value="3">強め</option></select></label>
-  <label class="opt"><span>★ のないチャンネルは未読ハイライトしない<small>★ を付けていないサーバー・チャンネルの強調を省きます（DM は対象外）</small></span><input type="checkbox" id="favOnlyUnread"></label>
-  <label class="opt"><span>本文プレビューを表示</span><input type="checkbox" id="showPreview"></label>
-  <label class="opt sub"><span>プレビューに残す履歴<small>0 で選んだ 1 件だけ。自分の発言も含みます</small></span><span><input type="number" id="history" min="0" max="10" step="1"> 件</span></label>
-  <h3>受信トレイ</h3>
-  <label class="opt"><span>使い方<small>受信トレイに入らない方は ★ を付けたものだけ受け取ります</small></span><select id="inboxMode">
+  <h3>受信トレイとメンション</h3>
+  <label class="opt"><span>受信トレイの使い方<small>受信トレイに入らない方は ★ を付けたものだけ受け取ります</small></span><select id="inboxMode">
     <option value="off">使わない</option>
     <option value="mix">サーバーと DM をまとめる</option>
     <option value="split">サーバーと DM を分ける</option>
     <option value="server">サーバーのみ</option>
     <option value="dm">DM のみ</option>
   </select></label>
+  <label class="opt"><span>自分へのメンションを重要扱いにする<small>受信トレイでの未読ハイライト・上固定と「★以外のメンション」タブの対象にします</small></span><input type="checkbox" id="mentionImportant"></label>
+  <label class="opt"><span>@everyone / @here も重要扱いにする<small>受信トレイでの未読ハイライト・上固定と「★以外のメンション」タブの対象にします</small></span><input type="checkbox" id="everyoneImportant"></label>
+  <label class="opt sub"><span>★以外のメンションをタブにまとめる<small>★ を付けていないチャンネルの重要扱いのメンションを「★以外のメンション」タブに表示します</small><small id="inboxMentionsNote">上のどちらかをオンにすると使えます</small></span><input type="checkbox" id="inboxMentions"></label>
+  <h3>未読とハイライト</h3>
+  <label class="opt"><span>未読ハイライトの強調</span><select id="unreadLevel"><option value="1">控えめ</option><option value="2">標準</option><option value="3">強め</option></select></label>
+  <label class="opt"><span>★ のないチャンネルは未読ハイライトしない<small>★ を付けていないサーバー・チャンネルの強調を省きます（DM・重要扱いのメンションは強調します）</small><small id="favOnlyUnreadNote">受信トレイ（サーバー）を使っているときに有効です</small></span><input type="checkbox" id="favOnlyUnread"></label>
+  <label class="opt"><span>重要な未読を上に固定<small>★・DM・重要扱いのメンションの未読を一覧の先頭に並べます</small></span><input type="checkbox" id="pinUnread"></label>
+  <h3>一覧とプレビュー</h3>
+  <label class="opt"><span>新着のまとめ方</span><select id="groupBy"><option value="server">サーバーごと</option><option value="channel">チャンネルごと</option></select></label>
+  <label class="opt sub"><span>スレッドの発言を親チャンネルにまとめる<small id="mergeThreadsNote">サーバーごとにまとめているときは、スレッドもサーバーにまとまります</small></span><input type="checkbox" id="mergeThreads"></label>
+  <label class="opt"><span>本文プレビューを表示</span><input type="checkbox" id="showPreview"></label>
+  <label class="opt sub"><span>プレビューに残す履歴<small>0 で選んだ 1 件だけ。自分の発言も含みます</small></span><span><input type="number" id="history" min="0" max="10" step="1"> 件</span></label>
   <h3>通知</h3>
   <table>
     <thead><tr><th>トレイ</th><th id="toastHead">トースト</th><th>通知音</th><th id="badgeHead">未読バッジ</th></tr></thead>

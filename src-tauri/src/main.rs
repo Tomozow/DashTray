@@ -19,6 +19,7 @@ use tokio::sync::oneshot;
 const SCOPES: [&str; 3] = ["rpc", "messages.read", "rpc.notifications.read"];
 const TEXT_TYPES: [i64; 2] = [0, 5]; // テキスト / アナウンス
 const VOICE_TYPES: [i64; 2] = [2, 13]; // ボイス / ステージ
+const MESSAGE_EVENTS: [&str; 3] = ["MESSAGE_CREATE", "MESSAGE_UPDATE", "MESSAGE_DELETE"];
 const VOICE_EVENTS: [&str; 2] = ["VOICE_STATE_CREATE", "VOICE_STATE_DELETE"];
 const THREAD_TYPES: [i64; 3] = [10, 11, 12]; // アナウンスのスレッド / 公開スレッド / プライベートスレッド
 const CATCH_UP_GAP_MS: u64 = 200; // 起動時の取り込みで GET_CHANNEL を送る間隔
@@ -109,7 +110,7 @@ fn default_notify() -> Notify {
     Notify { toast: true, sound: "chime".into(), badge: true }
 }
 
-// id 'inbox' / 'inbox-dm' / 'inbox-mix' は受信トレイ: ★ を持たず、受け取ったサーバー / DM / 両方の全メッセージを表示する
+// id 'inbox' / 'inbox-dm' / 'inbox-mix' / 'inbox-mentions' は受信トレイ: ★ を持たないシステムトレイ
 #[derive(Serialize, Deserialize, Clone)]
 struct TrayDef {
     id: String,
@@ -146,6 +147,14 @@ struct Msg {
     parent_id: Option<String>, // スレッドの発言なら親チャンネル（分からなければ None）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     thread: Option<String>, // スレッドの発言ならスレッド名
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    mention: bool, // 自分へのメンションを含む
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    mention_everyone: bool, // @everyone / @here を含む
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    edited: bool, // 投稿者が編集した
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    deleted: bool, // 投稿者が削除した
 }
 
 // RPC ではスレッドの一覧を取れないので、作成の知らせや通知で見つけたものを覚えておく
@@ -160,10 +169,11 @@ struct Thread {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 struct Settings {
-    inbox_all: bool, // 受信トレイ（全サーバー）を使う。オフなら ★ したものだけ受信する
-    inbox_dm: bool,  // 受信トレイ（全 DM）を使う
-    inbox_mix: bool, // サーバーと DM をまとめた受信トレイを使う
-    mix_dm_only: bool, // まとめた受信トレイでは DM だけ通知する（トースト・通知音・未読バッジ）
+    inbox_all: bool,       // 受信トレイ（全サーバー）を使う。オフなら ★ したものだけ受信する
+    inbox_dm: bool,        // 受信トレイ（全 DM）を使う
+    inbox_mix: bool,       // サーバーと DM をまとめた受信トレイを使う
+    inbox_mentions: bool,  // お気に入り外のメンション等をまとめたタブを使う
+    mix_dm_only: bool,     // まとめた受信トレイでは DM だけ通知する（トースト・通知音・未読バッジ）
     #[serde(skip_serializing)]
     inbox_badge: bool, // 旧「未読数をタブに表示」。読み込み時に受信トレイの Notify.badge へ移す
     group_by: String, // 新着のまとめ方 'server' | 'channel'
@@ -174,8 +184,10 @@ struct Settings {
     client_id: String, // 自分で作った Developer Portal アプリの ID。空なら共有の CLIENT_ID
     history: u64,      // プレビュー用にチャンネルごとに残す件数（0〜10、0 なら残さない）
     merge_threads: bool, // スレッドの発言を親チャンネルの行・履歴にまとめる
-    pin_unread: bool,    // ★ と DM の未読を一覧の先頭に固定する
+    pin_unread: bool,    // ★・DM・対象メンションの未読を一覧の先頭に固定する
     fav_only_unread: bool, // ★ を付けていないチャンネルは未読ハイライトしない
+    mention_important: bool, // 自分へのメンションを未読ハイライト・上固定・メンションタブの対象に含める
+    everyone_important: bool, // @everyone / @here を未読ハイライト・上固定・メンションタブの対象に含める
     unread_level: u8,    // 未読ハイライトの強調（1: 控えめ / 2: 標準 / 3: 強め）
 }
 impl Default for Settings {
@@ -184,6 +196,7 @@ impl Default for Settings {
             inbox_all: false,
             inbox_dm: false,
             inbox_mix: false,
+            inbox_mentions: false,
             mix_dm_only: false,
             inbox_badge: true,
             group_by: "server".into(),
@@ -196,6 +209,8 @@ impl Default for Settings {
             merge_threads: false,
             pin_unread: false,
             fav_only_unread: false,
+            mention_important: true,
+            everyone_important: false,
             unread_level: 2,
         }
     }
@@ -225,6 +240,12 @@ struct ChanInfo {
     guild_name: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct VoiceMember {
+    name: String,
+    avatar: Option<String>,
+}
+
 #[derive(Default)]
 struct Data {
     saved: Saved,
@@ -234,8 +255,8 @@ struct Data {
     channels: HashMap<String, Vec<Value>>, // guildId -> テキストチャンネル
     chan_info: HashMap<String, ChanInfo>,
     subs: HashSet<String>,
-    voice_subs: HashSet<String>,                          // 入退室を監視中のボイスチャンネル（VOICE_STATE_* を購読済み）
-    voice_members: HashMap<String, HashMap<String, String>>, // ボイスチャンネル id -> 今いるメンバー（ユーザー id -> 表示名）
+    voice_subs: HashSet<String>,                                  // 入退室を監視中のボイスチャンネル（VOICE_STATE_* を購読済み）
+    voice_members: HashMap<String, HashMap<String, VoiceMember>>, // ボイスチャンネル id -> 今いるメンバー（ユーザー id -> 表示名・アバター）
     last_sound: HashMap<String, Instant>, // チャンネルごとに最後に通知音を鳴らした時刻
     autostart: bool,
 }
@@ -257,7 +278,7 @@ fn s(v: &Value) -> String {
 }
 
 fn is_inbox(id: &str) -> bool {
-    id == "inbox" || id == "inbox-dm" || id == "inbox-mix"
+    id == "inbox" || id == "inbox-dm" || id == "inbox-mix" || id == "inbox-mentions"
 }
 
 // タスクトレイ用アイコン（Discord と見分けやすい封筒だけの形。未読ありは赤い点付き）
@@ -266,12 +287,25 @@ fn tray_icon(unread: bool) -> tauri::image::Image<'static> {
     tauri::image::Image::from_bytes(png).unwrap()
 }
 
-fn in_tray(t: &TrayDef, m: &Msg) -> bool {
+fn is_target_mention(s: &Settings, m: &Msg) -> bool {
+    (s.mention_important && m.mention) || (s.everyone_important && m.mention_everyone)
+}
+
+fn in_fav(f: &IndexMap<String, Fav>, m: &Msg) -> bool {
+    [Some(&m.channel_id), m.parent_id.as_ref(), m.guild_id.as_ref()].into_iter().flatten().any(|k| f.contains_key(k))
+}
+
+fn any_fav_msg(trays: &[TrayDef], m: &Msg) -> bool {
+    trays.iter().filter(|t| !is_inbox(&t.id)).any(|t| in_fav(&t.favorites, m))
+}
+
+fn in_tray(t: &TrayDef, m: &Msg, trays: &[TrayDef], s: &Settings) -> bool {
     match t.id.as_str() {
         "inbox-mix" => true,
         "inbox" => m.guild_id.is_some(),
         "inbox-dm" => m.guild_id.is_none(),
-        _ => [Some(&m.channel_id), m.parent_id.as_ref(), m.guild_id.as_ref()].into_iter().flatten().any(|k| t.favorites.contains_key(k)),
+        "inbox-mentions" => m.guild_id.is_some() && !any_fav_msg(trays, m) && is_target_mention(s, m),
+        _ => in_fav(&t.favorites, m),
     }
 }
 
@@ -281,18 +315,20 @@ fn tray_on(s: &Settings, t: &TrayDef) -> bool {
         "inbox" => s.inbox_all,
         "inbox-dm" => s.inbox_dm,
         "inbox-mix" => s.inbox_mix,
+        "inbox-mentions" => s.inbox_mentions && (s.mention_important || s.everyone_important),
         _ => true,
     }
 }
 
 // このトレイの通知設定を m に使うか（「DM だけ通知」のまとめた受信トレイはサーバーの発言を除く）
-fn tray_notifies(s: &Settings, t: &TrayDef, m: &Msg) -> bool {
-    tray_on(s, t) && in_tray(t, m) && !(s.mix_dm_only && t.id == "inbox-mix" && m.guild_id.is_some())
+fn tray_notifies(saved: &Saved, t: &TrayDef, m: &Msg) -> bool {
+    let s = &saved.settings;
+    tray_on(s, t) && in_tray(t, m, &saved.trays, s) && !(s.mix_dm_only && t.id == "inbox-mix" && m.guild_id.is_some())
 }
 
 // 受け取ったメッセージを残すか（使っているトレイのどれかに表示されるものだけ）
 fn receives(saved: &Saved, m: &Msg) -> bool {
-    saved.trays.iter().any(|t| tray_on(&saved.settings, t) && in_tray(t, m))
+    saved.trays.iter().any(|t| tray_on(&saved.settings, t) && in_tray(t, m, &saved.trays, &saved.settings))
 }
 
 fn avatar_url(u: &Value) -> Option<String> {
@@ -330,6 +366,11 @@ fn to_msg(m: &Value, cid: &str, place: &str, guild_id: Option<String>, me_id: Op
     if !m.is_object() || id.is_empty() {
         return None;
     }
+    let mention = me_id.is_some_and(|me| {
+        m["mentions"].as_array().is_some_and(|arr| arr.iter().any(|u| u["id"].as_str() == Some(me)))
+    });
+    let mention_everyone = m["mention_everyone"].as_bool().unwrap_or(false);
+    let edited = m["edited_timestamp"].as_str().is_some_and(|x| !x.is_empty());
     Some(Msg {
         id,
         channel_id: cid.into(),
@@ -343,7 +384,98 @@ fn to_msg(m: &Value, cid: &str, place: &str, guild_id: Option<String>, me_id: Op
         mine: me_id.is_some() && a["id"].as_str() == me_id,
         parent_id: None,
         thread: None,
+        mention,
+        mention_everyone,
+        edited,
+        deleted: false,
     })
+}
+
+// 投稿者によるメッセージ編集を一覧・履歴へ反映する。変更があれば true
+fn apply_message_update(saved: &mut Saved, cid: &str, m: &Value, me_id: Option<&str>) -> bool {
+    let id = s(&m["id"]);
+    if id.is_empty() {
+        return false;
+    }
+    // Embed 展開などで飛ぶ MESSAGE_UPDATE には edited_timestamp が付かないため、投稿者の編集だけを対象にする
+    if !m["edited_timestamp"].as_str().is_some_and(|x| !x.is_empty()) {
+        return false;
+    }
+    let has_body = m["content"].is_string() || m["attachments"].is_array() || m["embeds"].is_array();
+    let content = has_body.then(|| describe(m));
+    let mention = m["mentions"].as_array().map(|arr| {
+        me_id.is_some_and(|me| arr.iter().any(|u| u["id"].as_str() == Some(me)))
+    });
+    let mention_everyone = m["mention_everyone"].as_bool();
+    let mut changed = false;
+    for msg in saved.messages.iter_mut().filter(|x| x.id == id && (cid.is_empty() || x.channel_id == cid)) {
+        if msg.deleted {
+            continue;
+        }
+        let body_changed = content.as_ref().is_some_and(|c| &msg.content != c);
+        if body_changed || !msg.edited {
+            if let Some(c) = &content {
+                msg.content = c.clone();
+            }
+            msg.edited = true;
+            if let Some(v) = mention {
+                msg.mention |= v;
+            }
+            if let Some(v) = mention_everyone {
+                msg.mention_everyone |= v;
+            }
+            changed = true;
+        }
+    }
+    for (_, list) in saved.history.iter_mut().filter(|(k, _)| cid.is_empty() || k.as_str() == cid) {
+        for msg in list.iter_mut().filter(|x| x.id == id) {
+            if msg.deleted {
+                continue;
+            }
+            let body_changed = content.as_ref().is_some_and(|c| &msg.content != c);
+            if body_changed || !msg.edited {
+                if let Some(c) = &content {
+                    msg.content = c.clone();
+                }
+                msg.edited = true;
+                if let Some(v) = mention {
+                    msg.mention = v;
+                }
+                if let Some(v) = mention_everyone {
+                    msg.mention_everyone = v;
+                }
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+// 投稿者によるメッセージ削除を一覧・履歴へ反映する。変更があれば true
+fn apply_message_delete(saved: &mut Saved, cid: &str, mid: &str) -> bool {
+    if mid.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    for msg in saved.messages.iter_mut().filter(|x| x.id == mid && (cid.is_empty() || x.channel_id == cid)) {
+        if !msg.deleted {
+            msg.deleted = true;
+            msg.edited = false;
+            msg.content.clear();
+            changed = true;
+        }
+    }
+    for (_, list) in saved.history.iter_mut().filter(|(k, _)| cid.is_empty() || k.as_str() == cid) {
+        for msg in list.iter_mut().filter(|x| x.id == mid) {
+            if !msg.deleted {
+                msg.deleted = true;
+                msg.edited = false;
+                msg.content.clear();
+                changed = true;
+            }
+        }
+    }
+    changed
 }
 
 // スレッドの発言なら親チャンネルとスレッド名を付ける
@@ -469,10 +601,10 @@ fn show(app: &AppHandle) {
 }
 
 // ボイスチャンネルの前回のメンバーと今のメンバーの差分から、(自分以外の入退室一覧, 自分が入室中か) を返す
-fn voice_changes(prev: &HashMap<String, String>, now: &HashMap<String, String>, me: Option<&str>) -> (Vec<(String, String, bool)>, bool) {
+fn voice_changes(prev: &HashMap<String, VoiceMember>, now: &HashMap<String, VoiceMember>, me: Option<&str>) -> (Vec<(String, VoiceMember, bool)>, bool) {
     let in_room = me.is_some_and(|m| now.contains_key(m));
-    let joined = now.iter().filter(|(u, _)| !prev.contains_key(*u)).map(|(u, n)| (u.clone(), n.clone(), true));
-    let left = prev.iter().filter(|(u, _)| !now.contains_key(*u)).map(|(u, n)| (u.clone(), n.clone(), false));
+    let joined = now.iter().filter(|(u, _)| !prev.contains_key(*u)).map(|(u, m)| (u.clone(), m.clone(), true));
+    let left = prev.iter().filter(|(u, _)| !now.contains_key(*u)).map(|(u, m)| (u.clone(), m.clone(), false));
     let events = joined.chain(left).filter(|(u, _, _)| me != Some(u.as_str())).collect();
     (events, in_room)
 }
@@ -509,7 +641,7 @@ impl Core {
             let d = self.lock();
             let s = &d.saved;
             s.settings.tray_badge
-                && s.messages.iter().any(|m| !m.read && s.trays.iter().any(|t| t.notify.badge && tray_notifies(&s.settings, t, m)))
+                && s.messages.iter().any(|m| !m.read && s.trays.iter().any(|t| t.notify.badge && tray_notifies(s, t, m)))
         };
         let v = self.view();
         if let Some(t) = self.app.tray_by_id("main") {
@@ -781,7 +913,8 @@ impl Core {
         let (all, favs, mut want, guild_ids, threads) = {
             let d = self.lock();
             let favs: HashSet<String> = d.saved.trays.iter().flat_map(|t| t.favorites.keys().cloned()).collect();
-            let all = d.saved.settings.inbox_all || d.saved.settings.inbox_mix;
+            let mentions_on = d.saved.settings.inbox_mentions && (d.saved.settings.mention_important || d.saved.settings.everyone_important);
+            let all = d.saved.settings.inbox_all || d.saved.settings.inbox_mix || mentions_on;
             let all_dm = d.saved.settings.inbox_dm || d.saved.settings.inbox_mix;
             let dms: HashSet<String> = d.saved.dms.keys().filter(|id| all_dm || favs.contains(*id)).cloned().collect();
             (all, favs, dms, d.guilds.iter().map(|g| s(&g["id"])).collect::<Vec<_>>(), d.saved.threads.clone())
@@ -812,6 +945,11 @@ impl Core {
             }
             match self.cmd("SUBSCRIBE", json!({ "channel_id": id }), Some("MESSAGE_CREATE")).await {
                 Ok(_) => {
+                    for evt in &MESSAGE_EVENTS[1..] {
+                        if let Err(e) = self.cmd("SUBSCRIBE", json!({ "channel_id": id }), Some(evt)).await {
+                            eprintln!("SUBSCRIBE {evt} {id} {e}");
+                        }
+                    }
                     self.lock().subs.insert(id.clone());
                 }
                 Err(e) => eprintln!("SUBSCRIBE {id} {e}"),
@@ -819,7 +957,9 @@ impl Core {
         }
         let extra: Vec<String> = self.lock().subs.iter().filter(|x| !want.contains(*x)).cloned().collect();
         for id in extra {
-            let _ = self.cmd("UNSUBSCRIBE", json!({ "channel_id": id }), Some("MESSAGE_CREATE")).await;
+            for evt in MESSAGE_EVENTS {
+                let _ = self.cmd("UNSUBSCRIBE", json!({ "channel_id": id }), Some(evt)).await;
+            }
             self.lock().subs.remove(&id);
         }
         self.sync_voice_subs(voice_want).await;
@@ -859,16 +999,21 @@ impl Core {
         }
     }
 
-    // GET_CHANNEL の voice_states から、そのボイスチャンネルにいるメンバー（ユーザー id -> 表示名）を得る
-    async fn voice_members(&self, cid: &str) -> Option<HashMap<String, String>> {
+    // GET_CHANNEL の voice_states から、そのボイスチャンネルにいるメンバー（ユーザー id -> 表示名・アバター）を得る
+    async fn voice_members(&self, cid: &str) -> Option<HashMap<String, VoiceMember>> {
         let ch = self.cmd("GET_CHANNEL", json!({ "channel_id": cid }), None).await.ok()?;
         let list = ch["voice_states"].as_array()?;
         Some(
             list.iter()
                 .map(|v| {
                     let u = &v["user"];
-                    let name = [&v["nick"], &u["global_name"], &u["username"]].into_iter().map(s).find(|x| !x.is_empty()).unwrap_or_default();
-                    (s(&u["id"]), name)
+                    let name = [&v["nick"], &v["member"]["nick"], &u["global_name"], &u["username"]]
+                        .into_iter()
+                        .map(s)
+                        .find(|x| !x.is_empty())
+                        .unwrap_or_default();
+                    let avatar = u["avatar"].as_str().filter(|x| !x.is_empty()).map(String::from);
+                    (s(&u["id"]), VoiceMember { name, avatar })
                 })
                 .collect(),
         )
@@ -884,28 +1029,28 @@ impl Core {
             let prev = self.lock().voice_members.insert(cid.clone(), now.clone());
             let Some(prev) = prev else { continue }; // 初回は控えるだけ
             let (events, in_room) = voice_changes(&prev, &now, me.as_deref());
-            for (uid, name, joined) in events {
+            for (uid, member, joined) in events {
                 // 自分が入室中の部屋では Discord 側で入退室音が鳴るので DashTray の通知音は鳴らさない
-                self.voice_notify(&cid, &uid, &name, joined, in_room);
+                self.voice_notify(&cid, &uid, &member, joined, in_room);
             }
         }
     }
 
     // 入退室を、その場で届いたメッセージのように一覧・履歴・未読・通知に流す（★ したトレイに出る）
-    fn voice_notify(&self, cid: &str, uid: &str, name: &str, joined: bool, mute_sound: bool) {
+    fn voice_notify(&self, cid: &str, uid: &str, member: &VoiceMember, joined: bool, mute_sound: bool) {
         // Discord の snowflake 風 id（時刻順に並ぶ）。低い 22 ビットは同時刻の重なり避け
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
         let id = (((now.as_millis() as u64).saturating_sub(1_420_070_400_000)) << 22) | (now.subsec_nanos() as u64 & 0x3F_FFFF);
         let what = if joined { "入室" } else { "退室" };
         let msg = json!({
             "id": id.to_string(),
-            "author": { "id": uid, "username": name },
+            "author": { "id": uid, "username": member.name, "avatar": member.avatar },
             "content": format!("ボイスチャンネルに{what}しました"),
             "timestamp": iso_now(),
         });
-        self.log(&format!("ボイス {what} {cid} {name}"));
+        self.log(&format!("ボイス {what} {cid} {}", member.name));
         let (place, gid) = self.place(cid);
-        self.add_message(cid, place, gid, &msg, true, mute_sound);
+        self.add_message(cid, place, gid, &msg, true, mute_sound, (false, false));
     }
     async fn on_event(self: Arc<Self>, evt: &str, data: Value) {
         let cid = s(&data["channel_id"]);
@@ -917,7 +1062,17 @@ impl Core {
                     self.find_thread(&tid, Some(cid.clone())).await;
                 }
                 let (place, gid) = self.place(&cid);
-                self.add_message(&cid, place, gid, &data["message"], true, false);
+                self.add_message(&cid, place, gid, &data["message"], true, false, (false, false));
+            }
+            "MESSAGE_UPDATE" => {
+                let msg = if data["message"].is_object() { &data["message"] } else { &data };
+                self.update_message(&cid, msg);
+            }
+            "MESSAGE_DELETE" => {
+                let mid = data["message"]["id"].as_str().or_else(|| data["id"].as_str()).unwrap_or("");
+                if !mid.is_empty() {
+                    self.delete_message(&cid, mid);
+                }
             }
             "NOTIFICATION_CREATE" => {
                 if self.lock().subs.contains(&cid) {
@@ -928,14 +1083,29 @@ impl Core {
                 // 購読していないスレッドの発言は通知でだけ分かる。覚えて購読に加える
                 if known || ch.as_ref().is_some_and(|c| self.remember_thread(&cid, c, None)) {
                     let (place, gid) = self.place(&cid);
-                    self.add_message(&cid, place, gid, &data["message"], true, false);
+                    self.add_message(&cid, place, gid, &data["message"], true, false, (false, false));
+                    return;
+                }
+                // 購読していないサーバーチャンネルの通知（受信トレイオフ時のお気に入り外メンションなど）
+                if let Some(gid) = ch.as_ref().and_then(|c| c["guild_id"].as_str()).map(String::from) {
+                    let ch_name = ch.as_ref().map(|c| s(&c["name"])).unwrap_or_default();
+                    let place = {
+                        let mut d = self.lock();
+                        let gname = d.guilds.iter().find(|g| g["id"] == gid.as_str()).map(|g| s(&g["name"])).unwrap_or_default();
+                        if !ch_name.is_empty() {
+                            d.chan_info.entry(cid.clone()).or_insert_with(|| ChanInfo {
+                                name: ch_name.clone(),
+                                guild_id: gid.clone(),
+                                guild_name: gname.clone(),
+                            });
+                        }
+                        if gname.is_empty() { format!("#{ch_name}") } else { format!("{gname} #{ch_name}") }
+                    };
+                    self.add_message(&cid, place, Some(gid), &data["message"], true, false, (false, false));
                     return;
                 }
                 // DM 一覧は RPC で取れないので、通知で届いた DM から一覧を作る
-                if ch.as_ref().is_some_and(|c| c["guild_id"].is_string()) {
-                    return; // サーバーのメッセージは MESSAGE_CREATE で受け取る
-                }
-                let icon = self.dm_icon(ch.as_ref()).or_else(|| data["icon_url"].as_str().map(String::from));
+                let icon = self.dm_icon(ch.as_ref()).or_else(|| data["icon_url"].as_str().filter(|u| u.starts_with("http")).map(String::from));
                 let (name, added) = {
                     let mut d = self.lock();
                     let fav = d.saved.trays.iter().find_map(|t| t.favorites.get(&cid)).map(|f| f.name.clone());
@@ -956,7 +1126,7 @@ impl Core {
                     let me = self.clone();
                     tauri::async_runtime::spawn(async move { me.sync_subs().await });
                 }
-                self.add_message(&cid, format!("DM {name}"), None, &data["message"], true, false);
+                self.add_message(&cid, format!("DM {name}"), None, &data["message"], true, false, (false, false));
             }
             _ => {}
         }
@@ -1064,6 +1234,7 @@ impl Core {
             }
             let Some(m) = new.pop() else { continue };
             let (place, gid) = self.place(&cid);
+            let mut extra_mentions = (false, false);
             {
                 // 最新以外は履歴にだけ入れる（最新は add_message が入れる）
                 let mut d = self.lock();
@@ -1071,6 +1242,10 @@ impl Core {
                 let mut changed = false;
                 let th = d.saved.threads.get(&cid).cloned();
                 for x in new.iter().filter_map(|x| to_msg(x, &cid, &place, gid.clone(), me_id.as_deref())).map(|x| with_thread(x, th.as_ref())) {
+                    if !x.mine {
+                        extra_mentions.0 |= x.mention;
+                        extra_mentions.1 |= x.mention_everyone;
+                    }
                     if receives(&d.saved, &x) {
                         changed |= push_history(&mut d.saved.history, &x, n);
                     }
@@ -1080,7 +1255,7 @@ impl Core {
                 }
             }
             added += 1;
-            if let Some((_, snd)) = self.add_message(&cid, place, gid, m, false, false) {
+            if let Some((_, snd)) = self.add_message(&cid, place, gid, m, false, false, extra_mentions) {
                 if !played {
                     played = true;
                     self.notify(String::new(), String::new(), false, Some(snd));
@@ -1091,16 +1266,40 @@ impl Core {
     }
 
     // live = false（取り込み）なら通知せず、鳴らすはずだった音を（トレイの位置, 音）で返す
-    fn add_message(&self, cid: &str, place: String, guild_id: Option<String>, m: &Value, live: bool, mute_sound: bool) -> Option<(usize, String)> {
+    fn add_message(
+        &self,
+        cid: &str,
+        place: String,
+        guild_id: Option<String>,
+        m: &Value,
+        live: bool,
+        mute_sound: bool,
+        extra_mentions: (bool, bool),
+    ) -> Option<(usize, String)> {
         let (title, body, toast, sound) = {
             let mut d = self.lock();
             let me_id = d.me.as_ref().map(|x| s(&x["id"]));
             let mut item = with_thread(to_msg(m, cid, &place, guild_id, me_id.as_deref())?, d.saved.threads.get(cid));
+            // 履歴には引き継ぎ前の生の発言を入れ、プレビューで本物のメンションだけタグが付くようにする
+            let hist_item = item.clone();
+            if !item.mine {
+                item.mention |= extra_mentions.0;
+                item.mention_everyone |= extra_mentions.1;
+            }
+            let (raw_mention, raw_everyone) = (item.mention, item.mention_everyone);
+            // 同じチャンネルに未読のメンションがあれば、後続の通常発言でメンション扱いが消えないよう引き継ぐ
+            let viewing = discord_title().is_some_and(|t| title_shows(&t, d.chan_info.get(cid), d.saved.dms.get(cid)));
+            if !item.mine && !viewing {
+                if let Some(prev) = d.saved.messages.iter().find(|x| x.channel_id == cid && !x.read) {
+                    item.mention |= prev.mention;
+                    item.mention_everyone |= prev.mention_everyone;
+                }
+            }
             if !receives(&d.saved, &item) {
                 return None;
             }
             let n = d.saved.settings.history as usize;
-            let changed = push_history(&mut d.saved.history, &item, n);
+            let changed = push_history(&mut d.saved.history, &hist_item, n);
             // 自分の発言は履歴にだけ入れる（一覧・未読・通知には入れない）
             if item.mine || d.saved.messages.iter().any(|x| x.id == item.id) {
                 if changed {
@@ -1111,8 +1310,13 @@ impl Core {
                 return None;
             }
             let author = item.author.clone();
+            // 1対1 DM は相手のアバター変更に追従できるよう最新の発言アイコンで更新する
+            if item.guild_id.is_none() && item.avatar.is_some() {
+                if let Some(dm) = d.saved.dms.get_mut(cid).filter(|dm| dm.group != Some(true)) {
+                    dm.icon = item.avatar.clone();
+                }
+            }
             // Discord でこのチャンネルを開いて見ているなら既読にして通知しない
-            let viewing = discord_title().is_some_and(|t| title_shows(&t, d.chan_info.get(cid), d.saved.dms.get(cid)));
             item.read = viewing;
             d.saved.messages.retain(|x| x.channel_id != cid);
             // 新しい順を保つ（取り込みでは受信済みより古いものも来る）
@@ -1121,8 +1325,15 @@ impl Core {
             d.saved.messages.insert(at, item.clone());
             self.save(&d);
             // このメッセージが表示されるトレイのどれかで有効なら 1 回だけ通知。音はタブの並びで先にあるトレイのもの
-            let hits: Vec<(usize, &TrayDef)> =
-                d.saved.trays.iter().enumerate().filter(|(_, t)| !viewing && tray_notifies(&d.saved.settings, t, &item)).collect();
+            // メンションタブは、今回の発言自体が対象メンションのときだけ新たに通知する
+            let raw_target = (d.saved.settings.mention_important && raw_mention) || (d.saved.settings.everyone_important && raw_everyone);
+            let hits: Vec<(usize, &TrayDef)> = d
+                .saved
+                .trays
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| !viewing && tray_notifies(&d.saved, t, &item) && (t.id != "inbox-mentions" || raw_target))
+                .collect();
             let toast = hits.iter().any(|(_, t)| t.notify.toast);
             let sound = hits.iter().find_map(|(i, t)| t.notify.sound.as_str().filter(|x| !x.is_empty()).map(|x| (*i, x.to_string())));
             if !live {
@@ -1137,6 +1348,35 @@ impl Core {
         self.update();
         self.notify(title, body, toast, sound);
         None
+    }
+
+    fn update_message(&self, cid: &str, m: &Value) {
+        let changed = {
+            let mut d = self.lock();
+            let me_id = d.me.as_ref().map(|x| s(&x["id"]));
+            let changed = apply_message_update(&mut d.saved, cid, m, me_id.as_deref());
+            if changed {
+                self.save(&d);
+            }
+            changed
+        };
+        if changed {
+            self.update();
+        }
+    }
+
+    fn delete_message(&self, cid: &str, mid: &str) {
+        let changed = {
+            let mut d = self.lock();
+            let changed = apply_message_delete(&mut d.saved, cid, mid);
+            if changed {
+                self.save(&d);
+            }
+            changed
+        };
+        if changed {
+            self.update();
+        }
     }
 
     fn notify(&self, title: String, body: String, toast: bool, sound: Option<String>) {
@@ -1178,15 +1418,15 @@ fn get(c: S) -> Value {
 }
 
 #[tauri::command]
-fn history(c: S, channel_id: String) -> Vec<Msg> {
-    merged_history(&c.lock().saved, &channel_id)
+fn history(c: S, channel_id: String, by_channel: Option<bool>) -> Vec<Msg> {
+    merged_history(&c.lock().saved, &channel_id, by_channel.unwrap_or(false))
 }
 
 // 一覧のまとめ方と同じ単位で履歴を集め、新しい n 件を古い順に。
-// サーバーごとならそのサーバー全体、スレッドをまとめるなら親チャンネルとそのスレッド、それ以外はそのチャンネルだけ
-fn merged_history(saved: &Saved, cid: &str) -> Vec<Msg> {
+// サーバーごとならそのサーバー全体（by_channel が true ならチャンネル単位）、スレッドをまとめるなら親チャンネルとそのスレッド、それ以外はそのチャンネルだけ
+fn merged_history(saved: &Saved, cid: &str, by_channel: bool) -> Vec<Msg> {
     let st = &saved.settings;
-    let guild = saved.history.get(cid).and_then(|l| l.first()).and_then(|m| m.guild_id.as_deref()).filter(|_| st.group_by == "server");
+    let guild = saved.history.get(cid).and_then(|l| l.first()).and_then(|m| m.guild_id.as_deref()).filter(|_| !by_channel && st.group_by == "server");
     let root = saved.threads.get(cid).and_then(|t| t.parent_id.as_deref()).unwrap_or(cid);
     let keep = |k: &str, m: &Msg| match guild {
         Some(g) => m.guild_id.as_deref() == Some(g),
@@ -1376,8 +1616,10 @@ fn mark_all_read(c: S, tray_id: String) {
     {
         let mut g = c.lock();
         let d = &mut *g;
-        if let Some(t) = d.saved.trays.iter().find(|x| x.id == tray_id) {
-            for m in d.saved.messages.iter_mut().filter(|m| in_tray(t, m)) {
+        if let Some(t) = d.saved.trays.iter().find(|x| x.id == tray_id).cloned() {
+            let trays = d.saved.trays.clone();
+            let settings = &d.saved.settings;
+            for m in d.saved.messages.iter_mut().filter(|m| in_tray(&t, m, &trays, settings)) {
                 m.read = true;
             }
         }
@@ -1401,6 +1643,9 @@ fn set_settings(c: S, patch: Value) {
         }
         if let Some(b) = patch["inboxMix"].as_bool() {
             d.saved.settings.inbox_mix = b;
+        }
+        if let Some(b) = patch["inboxMentions"].as_bool() {
+            d.saved.settings.inbox_mentions = b;
         }
         if let Some(b) = patch["mixDmOnly"].as_bool() {
             d.saved.settings.mix_dm_only = b;
@@ -1428,6 +1673,12 @@ fn set_settings(c: S, patch: Value) {
         if let Some(b) = patch["favOnlyUnread"].as_bool() {
             d.saved.settings.fav_only_unread = b;
         }
+        if let Some(b) = patch["mentionImportant"].as_bool() {
+            d.saved.settings.mention_important = b;
+        }
+        if let Some(b) = patch["everyoneImportant"].as_bool() {
+            d.saved.settings.everyone_important = b;
+        }
         if let Some(n) = patch["unreadLevel"].as_u64().filter(|n| (1..=3).contains(n)) {
             d.saved.settings.unread_level = n as u8;
         }
@@ -1443,7 +1694,7 @@ fn set_settings(c: S, patch: Value) {
         c.save(&d);
     }
     c.update();
-    if ["inboxAll", "inboxDm", "inboxMix"].iter().any(|k| !patch[k].is_null()) {
+    if ["inboxAll", "inboxDm", "inboxMix", "inboxMentions", "mentionImportant", "everyoneImportant"].iter().any(|k| !patch[k].is_null()) {
         resync(&c);
     }
 }
@@ -1512,6 +1763,9 @@ fn add_tray(c: S, name: String) -> String {
 
 #[tauri::command]
 fn duplicate_tray(c: S, id: String) -> Option<String> {
+    if is_inbox(&id) {
+        return None;
+    }
     let new_id = {
         let mut d = c.lock();
         let i = d.saved.trays.iter().position(|t| t.id == id)?;
@@ -1712,6 +1966,22 @@ fn main() {
                 mix.favorites.clear();
                 saved.trays.insert(i, mix);
             }
+            // お気に入り外のメンション等をまとめるタブ（システムトレイの末尾に置く）
+            if !saved.trays.iter().any(|t| t.id == "inbox-mentions") {
+                let i = saved.trays.iter().rposition(|t| is_inbox(&t.id)).map_or(0, |i| i + 1);
+                saved.trays.insert(
+                    i,
+                    TrayDef { id: "inbox-mentions".into(), name: "★以外のメンション".into(), favorites: IndexMap::new(), notify: default_notify() },
+                );
+            }
+            // 1対1 DM のサイドバーアイコンが古いままにならないよう、最新メッセージのアバターと同期する
+            for (cid, dm) in &mut saved.dms {
+                if dm.group != Some(true) {
+                    if let Some(av) = saved.messages.iter().find(|m| &m.channel_id == cid && !m.mine).and_then(|m| m.avatar.clone()) {
+                        dm.icon = Some(av);
+                    }
+                }
+            }
             // 受信トレイは既定でオフなので、★ を付けるトレイを 1 つは用意する
             if saved.trays.iter().all(|t| is_inbox(&t.id)) {
                 saved.trays.push(TrayDef { id: uuid::Uuid::new_v4().to_string(), name: "お気に入り".into(), favorites: IndexMap::new(), notify: default_notify() });
@@ -1849,18 +2119,39 @@ mod tests {
     #[test]
     fn mix_dm_only() {
         let tray = |id: &str| TrayDef { id: id.into(), name: String::new(), favorites: IndexMap::new(), notify: default_notify() };
-        let msg = |g: Option<&str>| Msg { id: "1".into(), channel_id: "c".into(), guild_id: g.map(String::from), r#where: String::new(), author: String::new(), avatar: None, content: String::new(), time: String::new(), read: false, mine: false, parent_id: None, thread: None };
+        let msg = |g: Option<&str>| Msg {
+            id: "1".into(),
+            channel_id: "c".into(),
+            guild_id: g.map(String::from),
+            r#where: String::new(),
+            author: String::new(),
+            avatar: None,
+            content: String::new(),
+            time: String::new(),
+            read: false,
+            mine: false,
+            parent_id: None,
+            thread: None,
+            mention: false,
+            mention_everyone: false,
+            edited: false,
+            deleted: false,
+        };
         let (mix, server, dm) = (tray("inbox-mix"), tray("inbox"), msg(None));
         let in_guild = msg(Some("g"));
-        let mut s = Settings { inbox_mix: true, inbox_all: true, ..Default::default() };
-        assert!(tray_notifies(&s, &mix, &in_guild) && tray_notifies(&s, &mix, &dm));
-        s.mix_dm_only = true;
-        assert!(!tray_notifies(&s, &mix, &in_guild) && tray_notifies(&s, &mix, &dm));
+        let mut saved = Saved {
+            trays: vec![mix.clone(), server.clone()],
+            settings: Settings { inbox_mix: true, inbox_all: true, ..Default::default() },
+            ..Default::default()
+        };
+        assert!(tray_notifies(&saved, &mix, &in_guild) && tray_notifies(&saved, &mix, &dm));
+        saved.settings.mix_dm_only = true;
+        assert!(!tray_notifies(&saved, &mix, &in_guild) && tray_notifies(&saved, &mix, &dm));
         // まとめた受信トレイ以外は変わらない
-        assert!(tray_notifies(&s, &server, &in_guild));
+        assert!(tray_notifies(&saved, &server, &in_guild));
         // まとめた受信トレイを使っていなければ DM でも通知しない
-        s.inbox_mix = false;
-        assert!(!tray_notifies(&s, &mix, &dm));
+        saved.settings.inbox_mix = false;
+        assert!(!tray_notifies(&saved, &mix, &dm));
     }
 
     #[test]
@@ -1875,18 +2166,21 @@ mod tests {
             push_history(&mut saved.history, &with_thread(m(id, cid), saved.threads.get(cid)), 3);
         }
         let ids = |v: Vec<Msg>| v.into_iter().map(|x| x.id).collect::<Vec<_>>();
-        assert_eq!(ids(merged_history(&saved, "t1")), ["2", "4"]);
+        assert_eq!(ids(merged_history(&saved, "t1", false)), ["2", "4"]);
         saved.settings.merge_threads = true;
-        assert_eq!(ids(merged_history(&saved, "t1")), ["2", "3", "4"]);
-        assert_eq!(ids(merged_history(&saved, "p1")), ["2", "3", "4"]);
-        // サーバーごとならサーバー全体の新しい n 件
+        assert_eq!(ids(merged_history(&saved, "t1", false)), ["2", "3", "4"]);
+        assert_eq!(ids(merged_history(&saved, "p1", false)), ["2", "3", "4"]);
+        // サーバーごとならサーバー全体の新しい n 件（by_channel ならチャンネル単位のまま）
         saved.settings.group_by = "server".into();
-        assert_eq!(ids(merged_history(&saved, "p1")), ["3", "4", "5"]);
+        assert_eq!(ids(merged_history(&saved, "p1", false)), ["3", "4", "5"]);
+        assert_eq!(ids(merged_history(&saved, "p1", true)), ["2", "3", "4"]);
         // 親チャンネルの ★ でスレッドの発言もトレイに入る
         let mut tray = TrayDef { id: "x".into(), name: String::new(), favorites: IndexMap::new(), notify: default_notify() };
         tray.favorites.insert("p1".into(), Fav { kind: "channel".into(), name: String::new() });
-        assert!(in_tray(&tray, &with_thread(m("6", "t1"), Some(&th))));
-        assert!(!in_tray(&tray, &m("7", "other")));
+        let trays = vec![tray.clone()];
+        let settings = Settings::default();
+        assert!(in_tray(&tray, &with_thread(m("6", "t1"), Some(&th)), &trays, &settings));
+        assert!(!in_tray(&tray, &m("7", "other"), &trays, &settings));
         assert_eq!(thread_from(&json!({ "type": 18, "message_reference": { "channel_id": "t9" } })).as_deref(), Some("t9"));
         assert_eq!(thread_from(&json!({ "type": 0, "thread": { "id": "t8" } })).as_deref(), Some("t8"));
         assert_eq!(thread_from(&json!({ "type": 0 })), None);
@@ -1904,15 +2198,16 @@ mod tests {
 
     #[test]
     fn voice_changes_mutes_when_in_room() {
-        let m = |pairs: &[(&str, &str)]| -> HashMap<String, String> { pairs.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect() };
+        let vm = |name: &str| VoiceMember { name: name.into(), avatar: Some("av1".into()) };
+        let m = |pairs: &[(&str, &str)]| -> HashMap<String, VoiceMember> { pairs.iter().map(|(k, v)| ((*k).into(), vm(v))).collect() };
         // 自分が入室中の部屋に別のユーザーが入ってきた -> イベントあり、in_room = true（音は鳴らさない）
         let (ev, in_room) = voice_changes(&m(&[("me", "自分")]), &m(&[("me", "自分"), ("u2", "相手")]), Some("me"));
         assert!(in_room);
-        assert_eq!(ev, vec![("u2".into(), "相手".into(), true)]);
+        assert_eq!(ev, vec![("u2".into(), vm("相手"), true)]);
         // 自分が入室していない部屋に別のユーザーが入ってきた -> in_room = false（音を鳴らす）
         let (ev, in_room) = voice_changes(&m(&[]), &m(&[("u2", "相手")]), Some("me"));
         assert!(!in_room);
-        assert_eq!(ev, vec![("u2".into(), "相手".into(), true)]);
+        assert_eq!(ev, vec![("u2".into(), vm("相手"), true)]);
         // 自分自身の入室はイベントに含めない
         let (ev, in_room) = voice_changes(&m(&[]), &m(&[("me", "自分")]), Some("me"));
         assert!(in_room);
@@ -1924,6 +2219,84 @@ mod tests {
         let s: Settings = serde_json::from_str("{}").unwrap();
         assert!(!s.pin_unread);
         assert!(!s.fav_only_unread);
+        assert!(s.mention_important);
+        assert!(!s.everyone_important);
+        assert!(!s.inbox_mentions);
         assert_eq!(s.unread_level, 2);
+    }
+
+    #[test]
+    fn mention_detection_and_tray_filtering() {
+        let direct = to_msg(&json!({ "id": "1", "author": { "id": "2", "username": "u" }, "mentions": [{ "id": "9" }] }), "c1", "p", Some("g1".into()), Some("9")).unwrap();
+        let everyone = to_msg(&json!({ "id": "2", "author": { "id": "2", "username": "u" }, "mention_everyone": true }), "c1", "p", Some("g1".into()), Some("9")).unwrap();
+        let plain = to_msg(&json!({ "id": "3", "author": { "id": "2", "username": "u" } }), "c1", "p", Some("g1".into()), Some("9")).unwrap();
+        let dm_mention = to_msg(&json!({ "id": "4", "author": { "id": "2", "username": "u" }, "mentions": [{ "id": "9" }] }), "dm1", "DM u", None, Some("9")).unwrap();
+        assert!(direct.mention && !direct.mention_everyone);
+        assert!(!everyone.mention && everyone.mention_everyone);
+        assert!(!plain.mention && !plain.mention_everyone);
+
+        let mentions_tray = TrayDef { id: "inbox-mentions".into(), name: "メンション".into(), favorites: IndexMap::new(), notify: default_notify() };
+        let mut fav_tray = TrayDef { id: "fav".into(), name: "お気に入り".into(), favorites: IndexMap::new(), notify: default_notify() };
+        fav_tray.favorites.insert("c_fav".into(), Fav { kind: "channel".into(), name: "fav".into() });
+        let fav_mention = to_msg(&json!({ "id": "5", "author": { "id": "2", "username": "u" }, "mentions": [{ "id": "9" }] }), "c_fav", "p", Some("g1".into()), Some("9")).unwrap();
+
+        let mut saved = Saved {
+            trays: vec![mentions_tray.clone(), fav_tray],
+            settings: Settings { inbox_mentions: true, mention_important: true, everyone_important: false, ..Default::default() },
+            ..Default::default()
+        };
+        assert!(tray_on(&saved.settings, &mentions_tray));
+        assert!(in_tray(&mentions_tray, &direct, &saved.trays, &saved.settings));
+        assert!(!in_tray(&mentions_tray, &everyone, &saved.trays, &saved.settings));
+        assert!(!in_tray(&mentions_tray, &plain, &saved.trays, &saved.settings));
+        // お気に入り内のチャンネルや DM はお気に入り外通知タブに入れない
+        assert!(!in_tray(&mentions_tray, &fav_mention, &saved.trays, &saved.settings));
+        assert!(!in_tray(&mentions_tray, &dm_mention, &saved.trays, &saved.settings));
+
+        // @everyone をオンにすると対象に含まれる
+        saved.settings.everyone_important = true;
+        assert!(in_tray(&mentions_tray, &everyone, &saved.trays, &saved.settings));
+
+        // どちらもオフならタブ自体が無効になる
+        saved.settings.mention_important = false;
+        saved.settings.everyone_important = false;
+        assert!(!tray_on(&saved.settings, &mentions_tray));
+    }
+
+    #[test]
+    fn message_edit_and_delete() {
+        let mut saved = Saved::default();
+        let m1 = to_msg(&json!({ "id": "10", "author": { "id": "2", "username": "u" }, "content": "元テキスト" }), "c1", "p", Some("g1".into()), Some("9")).unwrap();
+        let m2 = to_msg(&json!({ "id": "11", "author": { "id": "2", "username": "u" }, "content": "最新", "edited_timestamp": "2026-01-01T00:00:00Z" }), "c1", "p", Some("g1".into()), Some("9")).unwrap();
+        assert!(!m1.edited && !m1.deleted);
+        assert!(m2.edited && !m2.deleted);
+        saved.messages.push(m1.clone());
+        push_history(&mut saved.history, &m1, 5);
+        push_history(&mut saved.history, &m2, 5);
+
+        // edited_timestamp が無い MESSAGE_UPDATE（Embed 展開など）は編集扱いにしない
+        assert!(!apply_message_update(&mut saved, "c1", &json!({ "id": "10", "content": "元テキスト", "embeds": [{}] }), Some("9")));
+        assert!(!saved.messages[0].edited);
+
+        // 投稿者による編集は一覧・履歴ともに更新される
+        assert!(apply_message_update(
+            &mut saved,
+            "c1",
+            &json!({ "id": "10", "content": "編集後", "edited_timestamp": "2026-01-01T00:01:00Z", "mentions": [{ "id": "9" }] }),
+            Some("9")
+        ));
+        assert_eq!(saved.messages[0].content, "編集後");
+        assert!(saved.messages[0].edited && !saved.messages[0].deleted && saved.messages[0].mention);
+        assert_eq!(saved.history["c1"][0].content, "編集後");
+        assert!(saved.history["c1"][0].edited && saved.history["c1"][0].mention);
+
+        // 投稿者による削除は一覧・履歴ともに削除済みになり本文を消す
+        assert!(apply_message_delete(&mut saved, "c1", "10"));
+        assert!(saved.messages[0].deleted && !saved.messages[0].edited && saved.messages[0].content.is_empty());
+        assert!(saved.history["c1"][0].deleted && !saved.history["c1"][0].edited && saved.history["c1"][0].content.is_empty());
+
+        // 削除済みのメッセージへの再削除・後続編集は無視する
+        assert!(!apply_message_delete(&mut saved, "c1", "10"));
+        assert!(!apply_message_update(&mut saved, "c1", &json!({ "id": "10", "content": "復活", "edited_timestamp": "2026-01-01T00:02:00Z" }), Some("9")));
     }
 }
